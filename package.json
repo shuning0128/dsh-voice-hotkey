@@ -23,6 +23,10 @@
   },
   "author": "shuning0128",
   "type": "module",
+  "scripts": {
+    "test": "node test/harness.mjs",
+    "check": "node --check index.js && node --check client.js"
+  },
   "engines": {
     "dsh": ">=0.2.1-rc.1 <0.3.0-0"
   },
