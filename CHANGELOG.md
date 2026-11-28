@@ -22,7 +22,7 @@
 
 ### 文档
 
-- README 改为双语（`README.md` 英文、`README.zh.md` 中文），结构对齐官方自带的组合包；插件详情页通过 `locale/*.json` 的 `meta.detail` 指向对应版本。
+- README 改为双语（`README.md` 中文为默认，`README.en.md` 英文），结构对齐官方自带的组合包；插件详情页通过 `locale/*.json` 的 `meta.detail` 指向对应版本。
 - 开发记录移入 `docs/internal/`（不纳入版本库、不进发布包）。
 
 ### 界面

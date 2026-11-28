@@ -38,7 +38,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "README.md",
-    "README.zh.md",
+    "README.en.md",
     "docs/images/composer-keyboard-icon.png",
     "CHANGELOG.md",
     "icon.svg"

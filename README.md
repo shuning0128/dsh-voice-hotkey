@@ -1,101 +1,101 @@
 ---
-description: "A dedicated keyboard/mouse trigger for DeepSeek Harness voice input, with an optional send-after-transcription step."
+description: "为 DeepSeek Harness 的语音输入提供独立的键盘/鼠标开关，并可选在识别完成后自动发送。"
 kind: "package-bundle"
 ---
 
-# Voice Hotkey
+# 语音输入快捷键
 
-English | [中文](README.zh.md)
+[English](README.en.md) | 中文
 
-## Summary
+## 概述
 
-This package provides an independent trigger for the built-in voice input (dictation). Press once to start recording and press again to stop and transcribe, without using the microphone button beside the composer. The trigger is configurable and accepts keyboard combinations as well as mouse side buttons.
+本插件为「语音输入」（听写）提供独立的触发方式：按一次开始录音，再次按下停止并识别，无需操作会话输入框旁的麦克风按钮。触发键可自行设定，支持键盘组合与鼠标侧键。
 
-When the voice input plugin is not enabled, this package does not claim the key, and it reports the state in the interface instead of failing silently.
+当「语音输入」未启用时，本插件不会占用键位，也不会静默失败，而是在界面中说明当前状态。
 
-## Table of Contents
+## 目录
 
-- [Install](#install)
-- [Usage](#usage)
-- [Key rules](#key-rules)
-- [Send after transcription](#send-after-transcription)
-- [When the voice plugin is unavailable](#when-the-voice-plugin-is-unavailable)
-- [Known limitations](#known-limitations)
-- [Compatibility](#compatibility)
-- [License](#license)
+- [安装](#安装)
+- [使用](#使用)
+- [键位规则](#键位规则)
+- [自动发送](#自动发送)
+- [依赖未启用时的行为](#依赖未启用时的行为)
+- [已知限制](#已知限制)
+- [兼容性](#兼容性)
+- [许可](#许可)
 
 -----
 
-## Install
+## 安装
 
-In Plugins → Add plugin, enter:
+在「插件 → 添加插件」中输入：
 
 ```
 @shuning0128/dsh-voice-hotkey
 ```
 
-A local directory path is also accepted. After installation, enable the package in the plugin list.
+亦可填写本地目录路径。安装完成后在插件列表中启用本插件。
 
-Once enabled, a keyboard icon appears at the right end of the composer toolbar, indicating that the package is loaded:
+启用成功后，会话输入框工具栏的右端会出现一个键盘图标，表示本插件已加载：
 
-![Keyboard icon at the right end of the composer toolbar](docs/images/composer-keyboard-icon.png)
+![会话输入框右端的键盘图标](docs/images/composer-keyboard-icon.png)
 
-A red icon means either no key is configured or voice input is currently unavailable. Clicking the icon opens the configuration page.
+图标显示为红色时，表示尚未设置键位，或「语音输入」当前不可用。点击图标可进入配置页。
 
-## Usage
+## 使用
 
-1. Confirm that both "Voice input" and this package are enabled (see the previous section).
-2. On first activation a setup prompt appears: click the capture field, press the desired combination (mouse side buttons are accepted), then click Save. Choosing Later skips the prompt; the key can be configured on the plugin detail page afterwards.
-3. Use the configured trigger to start and stop recording.
+1. 确认「语音输入」与插件均已启用（见上一节）。
+2. 首次启用本插件时会出现快捷键引导：点击录制框，按下所需的组合（支持鼠标侧键），然后点击「保存」。选择「稍后」可跳过，之后在插件详情页中设置。
+3. 之后使用该键位即可开始或停止录音。
 
-The configuration page provides key capture and saving, Set as default (used by Restore default), and the auto-send switch. Changes take effect immediately without a restart.
+配置页提供键位录制与保存、「设为默认」（供「恢复默认」回退）、自动发送开关。修改后立即生效，无需重启。
 
-## Key rules
+## 键位规则
 
-- A key consists of modifiers plus one key, joined by `+`, case-insensitive, for example `ctrl+F8`, `meta+shift+D`, `ctrl+ArrowUp`.
-- **Every key must include `ctrl`, `alt`, or `⌘` (meta).** `Shift` is an additional modifier only: used alone it conflicts with ordinary typing, and unmodified function or symbol keys conflict with editor and browser behavior.
-- Exception: **mouse side buttons (`mouse4` back, `mouse5` forward) may be used alone**; their default behavior is empty.
-- Available keys: `F1`–`F12`, letters, digits, symbol keys, arrow keys, `Home`/`End`, `PgUp`/`PgDn`, `Ins`/`Del`, `Space`, `Tab`, `Enter`.
-- The numeric keypad uses distinct names: `num1`–`num0`, `num+` `num-` `num*` `num/` `num.`. Main-row digits and keypad digits are independent.
-- Mouse buttons: `mouse1`–`mouse5` (1 left, 2 middle, 3 right, 4 back, 5 forward), also written `middle`/`back`/`forward`.
-- On the web, browser-reserved combinations (`Ctrl+W`, `Ctrl+T`, `Ctrl+Tab`, `F5`, `F11`, `F12`, and similar) are rejected because `preventDefault` cannot take effect there. The desktop app is not affected.
+- 键位由修饰键与一个按键组成，以 `+` 连接，大小写不敏感，例如 `ctrl+F8`、`meta+shift+D`、`ctrl+ArrowUp`。
+- **每个键位必须包含 `ctrl`、`alt` 或 `⌘`（meta）之一。** `Shift` 仅作为附加修饰键：单独使用会与常规输入冲突，无修饰键的功能键或符号键也会与编辑器及浏览器行为冲突。
+- 例外：**鼠标侧键（`mouse4` 后退、`mouse5` 前进）可单独使用**，其默认行为为空。
+- 可用按键：`F1`–`F12`、字母、数字、符号键、方向键、`Home`/`End`、`PgUp`/`PgDn`、`Ins`/`Del`、`Space`、`Tab`、`Enter`。
+- 数字小键盘使用独立写法：`num1`–`num0`、`num+` `num-` `num*` `num/` `num.`。主键区数字与小键盘互不影响。
+- 鼠标按键：`mouse1`–`mouse5`（1 左、2 中、3 右、4 后退、5 前进），亦可写作 `middle`/`back`/`forward`。
+- 网页版额外拒绝浏览器保留的组合（`Ctrl+W`、`Ctrl+T`、`Ctrl+Tab`、`F5`、`F11`、`F12` 等），在这些组合上 `preventDefault` 无法生效；桌面端不受此限制。
 
-Keys do not need to be typed: click the capture field and press the combination.
+键位无需手动书写：点击输入框后直接按下组合即可录制。
 
-## Send after transcription
+## 自动发送
 
-Disabled by default. When *Send automatically after transcription* is enabled, the transcription is submitted without pressing Enter.
+默认关闭。启用「识别完成后自动发送」后，识别结果将直接提交，无需再按回车。
 
-- The delay is user-defined: `0` sends immediately, with a maximum of 600 seconds.
-- Press `Esc` during the delay to cancel this send.
-- A send occurs only when the recording was started by the trigger and the text was actually inserted into the draft. Cancelled recordings, empty transcriptions, and insertions rejected because the draft changed are not sent.
-- Recordings started with the microphone button do not trigger auto-send.
+- 延时时间可自行填写：`0` 表示立即发送，上限 600 秒。
+- 延时期间按 `Esc` 可取消本次发送。
+- 仅当本次录音由快捷键发起、且文本确实插入草稿时才会发送。录音被取消、未识别出文本、或因草稿变动导致插入失败时，均不发送。
+- 通过麦克风按钮发起的录音不会触发自动发送。
 
-## When the voice plugin is unavailable
+## 依赖未启用时的行为
 
-This package depends on the voice input plugin. While that plugin is not enabled:
+本插件依赖「语音输入」插件。当后者未启用时：
 
-- The trigger does not respond and does not claim the key.
-- Pressing the trigger shows a red notice below the composer with Enable or Open plugin actions.
-- The plugin detail page shows a red notice at the top, and a badge appears beside the title.
-- Enabling this package from the plugin list opens a dialog explaining the reason.
-- Once voice input is enabled again, everything resumes without reinstalling this package.
+- 快捷键不响应，且不占用该键位。
+- 按下快捷键时，输入框下方显示红色说明，并提供「启用」或「打开插件」操作。
+- 插件详情页顶部显示红色提示，标题旁显示「语音插件未启用」标记。
+- 从插件列表启用本插件时，弹出对话框说明原因。
+- 「语音输入」重新启用后自动恢复，无需重新安装本插件。
 
-Not installed and not enabled are distinguished: when the plugin is missing, the dialog shows the package name, which can be clicked to copy for use in Plugins → Add plugin.
+「未安装」与「未启用」分别判断：未安装时对话框给出包名，点击即可复制，粘贴至「插件 → 添加插件」完成安装。
 
-## Known limitations
+## 已知限制
 
-- Auto-send is state-inferred: it observes the voice transcription row disappearing after recognition finishes, then submits Enter to the draft. It does not rely on an upstream event notification.
-- Auto-send locates the composer as the last editable region on the page. Under the standard layout this is the session composer; if the page structure changes, the composer may not be found and nothing is sent.
-- Diagnostic state is written to the window title (`·voice:<state>`); that suffix is overwritten by session navigation and is not a durable status indicator.
-- A disabled plugin runs no code, so "this package is disabled" cannot be reported in the interface; it is visible only in the plugin list.
+- 自动发送基于状态推断：观察「语音输入」的转写行在识别结束后消失，再向草稿提交回车。该判定不依赖上游事件通知。
+- 自动发送通过页面中最后一个可编辑区域定位输入框。常规布局下即会话输入框；页面结构变化时可能无法定位，此时不会发送。
+- 诊断状态写入窗口标题（`·voice:<state>`），该后缀会被会话导航覆盖，不建议作为长期状态显示。
+- 插件停用时其代码不会运行，因此「本插件已停用」无法在界面中提示，仅在插件列表可见。
 
-## Compatibility
+## 兼容性
 
-- DeepSeek Harness `>=0.2.1-rc.1 <0.3.0-0`.
-- Fully verified on `0.2.3-alpha.2`; interfaces statically reviewed against `0.2.1-rc.1` and `0.2.2-rc.1`.
-- `0.2.1-rc.1` lacks `pluginNavigation.openList` (introduced in 0.2.2); on that version Open plugin list does not navigate, and everything else works as documented.
+- DeepSeek Harness `>=0.2.1-rc.1 <0.3.0-0`。
+- 在 `0.2.3-alpha.2` 上完整验证；`0.2.1-rc.1` 与 `0.2.2-rc.1` 已完成接口静态核对。
+- `0.2.1-rc.1` 缺少 `pluginNavigation.openList`（0.2.2 引入），该版本下「打开插件列表」无跳转，其余功能正常。
 
-## License
+## 许可
 
 MIT

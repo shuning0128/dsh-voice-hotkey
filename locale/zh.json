@@ -2,6 +2,6 @@
   "meta": {
     "title": "语音输入快捷键",
     "description": "通过键盘触发语音输入：按一次开始录音，再次按下停止并识别（需先启用「语音输入」）。键位可在插件详情页修改。",
-    "detail": "README.zh.md"
+    "detail": "README.md"
   }
 }
