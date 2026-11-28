@@ -18,6 +18,9 @@
     "speech-to-text"
   ],
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "author": "shuning0128",
   "type": "module",
   "engines": {
