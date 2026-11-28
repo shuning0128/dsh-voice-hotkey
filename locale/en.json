@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Voice input hotkey",
+    "description": "Trigger voice input from the keyboard: press once to start recording, press again to stop and transcribe (requires the \"Voice input\" plugin). The key can be changed on the plugin detail page.",
+    "detail": "README.md"
+  }
+}
