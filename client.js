@@ -23,8 +23,9 @@ window.__ModuleLoader__.load({
       return false
     })()
 
-    function findButton(pattern) {
-      const buttons = document.querySelectorAll('button[aria-label]')
+    function findButton(pattern, root) {
+      const scope = root || document
+      const buttons = scope.querySelectorAll('button[aria-label]')
       for (const button of buttons) {
         const label = (button.getAttribute('aria-label') || '').trim()
         if (pattern.test(label)) return button
@@ -32,41 +33,171 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
-    // The voice plugin renders this row only while it is capturing or awaiting a transcript.
-    function capturing() {
-      return document.querySelector('[data-voice-activity]') !== null
+    function voiceRow(root) {
+      const scope = root || document
+      return scope.querySelector('[data-voice-activity]')
     }
 
-    // Returns undefined when the dictation control is not on screen.
-    function toggle() {
-      if (capturing()) {
-        const stop = findButton(STOP)
-        if (stop === undefined) return '找不到停止录音按钮'
-        stop.click()
-        return undefined
+    function buttonDisabled(button) {
+      return button.disabled === true || button.getAttribute('aria-disabled') === 'true'
+    }
+
+    // Find the nearest composer that contains both this slot and its editor. This
+    // avoids selecting an editor or send button from another open conversation.
+    function composerRoot(anchor) {
+      let node = anchor
+      while (node && node !== document) {
+        if (typeof node.querySelector === 'function' && node.querySelector('[data-composer-input]')) return node
+        node = node.parentElement
       }
-      const start = findButton(START)
-      if (start === undefined) return '语音输入按钮不可用'
+      return undefined
+    }
+
+    function composerEditor(root) {
+      if (!root || typeof root.querySelectorAll !== 'function') return undefined
+      const editors = root.querySelectorAll('[data-composer-input][contenteditable="true"]')
+      return editors.length === 1 ? editors[0] : undefined
+    }
+
+    // Slots register the session they belong to. Global hotkeys use the active
+    // composer; focus and pointer activity update that selection.
+    const composerSessions = new Map()
+    let activeComposerId
+    function registerComposer(props, anchorRef, latest) {
+      const id = props.sessionId
+      if (id === undefined || id === null) return undefined
+      const record = {
+        id,
+        getInput: () => latest.current.input,
+        getInputActions: () => latest.current.inputActions,
+        getRoot: () => composerRoot(anchorRef.current),
+      }
+      composerSessions.set(id, record)
+      if (activeComposerId === undefined || !composerSessions.has(activeComposerId)) activeComposerId = id
+      return () => {
+        if (composerSessions.get(id) !== record) return
+        composerSessions.delete(id)
+        if (activeComposerId === id) activeComposerId = composerSessions.keys().next().value
+      }
+    }
+
+    function noteComposer(id) {
+      if (id !== undefined && composerSessions.has(id)) activeComposerId = id
+    }
+
+    function noteComposerActivity(target) {
+      if (!target) return
+      for (const [id, record] of composerSessions) {
+        const root = record.getRoot()
+        const editor = composerEditor(root)
+        if (!editor) continue
+        if (target === editor || (typeof editor.contains === 'function' && editor.contains(target))) {
+          activeComposerId = id
+          return
+        }
+      }
+    }
+
+    function currentComposer() {
+      let record = composerSessions.get(activeComposerId)
+      if (!record && composerSessions.size === 1) record = composerSessions.values().next().value
+      if (record) {
+        const root = record.getRoot()
+        const editor = composerEditor(root)
+        if (!root || !editor) return undefined
+        return { token: record, root, editor, getInput: record.getInput, getInputActions: record.getInputActions }
+      }
+      // Older shells can still use the hotkey when exactly one composer exists.
+      // They do not get auto-send without a registered input state and submit API.
+      const editors = document.querySelectorAll('[data-composer-input][contenteditable="true"]')
+      if (editors.length !== 1) return undefined
+      const editor = editors[0]
+      const root = composerRoot(editor)
+      if (!root) return undefined
+      return { token: editor, root, editor, getInput: () => undefined, getInputActions: () => undefined }
+    }
+
+    function sameComposer(session) {
+      const current = currentComposer()
+      return current !== undefined && current.token === session.token && current.editor === session.editor
+    }
+
+    // Returns undefined on success, or a user-readable reason when no safe action exists.
+    function toggle(session) {
+      if (!session) return '找不到当前会话的语音输入框，请先点击一个输入框。'
+      const row = voiceRow(session.root)
+      if (row) {
+        const phase = row.getAttribute('data-voice-activity')
+        if (phase === 'recording') {
+          const stop = findButton(STOP, session.root)
+          if (!stop) return '找不到停止录音按钮。'
+          if (buttonDisabled(stop)) return '停止录音按钮当前不可用。'
+          stop.click()
+          return undefined
+        }
+        if (phase === 'requesting') return '正在等待麦克风权限，请使用语音工具条上的取消按钮。'
+        if (phase === 'transcribing') return '正在识别语音，请稍候。'
+        if (phase === 'feedback') return '请先处理语音工具条上的识别结果或错误提示。'
+        return '语音输入正在处理，请稍候。'
+      }
+      const start = findButton(START, session.root)
+      if (!start) return '语音输入尚未就绪，请查看输入框中的麦克风状态。'
+      if (buttonDisabled(start)) return '语音输入当前不可用，请查看输入框状态。'
       start.click()
       return undefined
     }
 
     // ---- 识别完成后自动发送 ---------------------------------------------------
-    // 只在「这次录音是本插件触发的、并且真的走完了 transcribing」时才发送：
-    // 录音取消、转写为空、草稿被改动导致插入失败，都不会发。
-    const SEND_LABEL = /^(发送消息|排队发送|插话发送|Send message|Send the message|Queue message|Steer|送信|Senden|Enviar|Enviar mensagem|Invia|Отправить)/iu
+    // Auto-send is deliberately fail-closed: an idle voice row alone is not proof
+    // that text was inserted. The session draft must advance after transcribing,
+    // then remain unchanged until the formal session submit API is called.
     let autoSend = false
     let autoSendDelaySeconds = 0
+    // 繁忙时的发送方式：'queue' 走会话官方提交接口（消息进队列）；'enter' 合成回车，
+    // 与用户按回车同一条路径——繁忙时是排队还是插队由 DSH 设置「繁忙时的发送行为」决定。
+    let autoSendBusy = 'queue'
     let autoSession
     let autoSendTimer
     let dictationWatcher
     let pendingAutoSend = false
 
-    // 延时秒数由用户自己填：0 = 立即发送，上限 MAX_AUTO_SEND_DELAY 秒。
     const MAX_AUTO_SEND_DELAY = 600
     function clampDelay(value) {
       const number = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0
       return number < 0 ? 0 : number > MAX_AUTO_SEND_DELAY ? MAX_AUTO_SEND_DELAY : number
+    }
+
+    function attachmentKey(input) {
+      return JSON.stringify(Array.isArray(input && input.attachmentIds) ? input.attachmentIds : [])
+    }
+
+    function hasDraft(input) {
+      return Boolean(input && ((typeof input.draft === 'string' && input.draft.trim() !== '')
+        || (Array.isArray(input.attachmentIds) && input.attachmentIds.length > 0)))
+    }
+
+    function inputCanSubmit(input) {
+      return input && (input.phase === undefined || input.phase === 'plain' || input.phase === 'claimed')
+    }
+
+    function autoSendSupported(session) {
+      const input = session.getInput()
+      const actions = session.getInputActions()
+      return Boolean(input && Number.isFinite(input.draftRev) && actions && typeof actions.submit === 'function')
+    }
+
+    function stopWatching() {
+      if (dictationWatcher !== undefined) { clearInterval(dictationWatcher); dictationWatcher = undefined }
+    }
+
+    function cancelAutoSend(announce) {
+      const hadPending = autoSession !== undefined || autoSendTimer !== undefined || pendingAutoSend
+      stopWatching()
+      if (autoSendTimer !== undefined) { clearTimeout(autoSendTimer); autoSendTimer = undefined }
+      autoSession = undefined
+      pendingAutoSend = false
+      if (hadPending && hintKind === 'autosend') clearHint()
+      if (hadPending && announce) showHint('已取消自动发送。', 'autosend')
     }
 
     // 合成键盘事件在没有 KeyboardEvent 的环境里退化成普通对象，方便单测。
@@ -75,93 +206,101 @@ window.__ModuleLoader__.load({
       try { return new KeyboardEvent('keydown', init) } catch (error) { return { type: 'keydown', ...init } }
     }
 
-    function composerEditor() {
-      const nodes = document.querySelectorAll('[contenteditable="true"]')
-      for (let at = nodes.length - 1; at >= 0; at -= 1) {
-        const node = nodes[at]
-        if (node && typeof node.dispatchEvent === 'function') return node
+    function sendDraft(session) {
+      if (!autoSend || !sameComposer(session) || session.editor.isConnected === false) {
+        showHint('会话或输入框已切换，已取消自动发送。', 'status')
+        return false
       }
-      return undefined
-    }
-
-    // 先走回车（和用户按回车完全同一条路径：会自动处理发送/排队/插话三种模式），
-    // 编辑器找不到时退化成点发送按钮。
-    function sendDraft() {
-      const editor = composerEditor()
-      if (editor !== undefined) {
-        try { if (typeof editor.focus === 'function') editor.focus() } catch (error) { /* ignore */ }
-        editor.dispatchEvent(makeEnterEvent())
+      const input = session.getInput()
+      const actions = session.getInputActions()
+      if (!input || !actions || typeof actions.submit !== 'function') {
+        showHint('当前版本无法确认草稿状态，未自动发送。', 'status')
+        return false
+      }
+      if (input.draftRev !== session.insertedRev || input.draft !== session.insertedDraft
+        || attachmentKey(input) !== session.insertedAttachments) {
+        showHint('草稿在延时期间发生变化，已取消自动发送。', 'status')
+        return false
+      }
+      if (!hasDraft(input) || !inputCanSubmit(input)) {
+        showHint('当前草稿或会话状态不允许自动发送。', 'status')
+        return false
+      }
+      try {
+        // 插队发送：走回车的原路，繁忙时是排队还是插队由 DSH 设置决定。
+        // 编辑器不在时退回官方提交接口——宁可排队，也不把识别结果丢掉。
+        if (autoSendBusy === 'enter' && session.editor
+          && typeof session.editor.dispatchEvent === 'function') {
+          try { if (typeof session.editor.focus === 'function') session.editor.focus() } catch (error) { /* ignore */ }
+          session.editor.dispatchEvent(makeEnterEvent())
+          return true
+        }
+        const result = actions.submit()
+        if (result && typeof result.catch === 'function') {
+          result.catch(() => showHint('自动发送失败，请手动发送。', 'status'))
+        }
         return true
+      } catch (error) {
+        showHint('自动发送失败，请手动发送。', 'status')
+        return false
       }
-      const buttons = document.querySelectorAll('button[aria-label]')
-      for (const button of buttons) {
-        const label = (button.getAttribute('aria-label') || '').trim()
-        if (SEND_LABEL.test(label)) { button.click(); return true }
-      }
-      console.warn('[voice-hotkey] 自动发送：找不到输入框或发送按钮')
-      return false
     }
 
-    function stopWatching() {
-      if (dictationWatcher !== undefined) { clearInterval(dictationWatcher); dictationWatcher = undefined }
-      autoSession = undefined
-    }
-
-    function scheduleAutoSend() {
-      if (!autoSend || autoSendTimer !== undefined) return
+    function scheduleAutoSend(session) {
+      if (!autoSend || autoSession !== session || autoSendTimer !== undefined) return
       const seconds = autoSendDelaySeconds
-      // 记下此刻的输入框：延时期间如果换了会话/页面，原来的节点会被摘掉，
-      // 这时宁可不发，也不能把这次识别发到别处去。
-      const target = composerEditor()
-      if (seconds <= 0) {
-        autoSendTimer = setTimeout(() => {
-          autoSendTimer = undefined
-          clearHint()
-          if (target !== undefined && target.isConnected === false) return
-          sendDraft()
-        }, 60)
-      } else {
-        pendingAutoSend = true
-        showHint('将在 ' + seconds + ' 秒后自动发送，按 Esc 取消。', 'autosend')
-        autoSendTimer = setTimeout(() => {
-          autoSendTimer = undefined
-          if (!pendingAutoSend) return
-          pendingAutoSend = false
-          clearHint()
-          if (target !== undefined && target.isConnected === false) return
-          sendDraft()
-        }, seconds * 1000)
-      }
+      pendingAutoSend = true
+      if (seconds > 0) showHint('将在 ' + seconds + ' 秒后自动发送，按 Esc 取消；修改草稿也会取消。', 'autosend')
+      autoSendTimer = setTimeout(() => {
+        autoSendTimer = undefined
+        if (!pendingAutoSend || autoSession !== session) return
+        pendingAutoSend = false
+        const sent = sendDraft(session)
+        autoSession = undefined
+        if (sent) clearHint()
+      }, seconds > 0 ? seconds * 1000 : 60)
       if (autoSendTimer && typeof autoSendTimer.unref === 'function') autoSendTimer.unref()
     }
 
-    // 取消一次待发：Esc 或插件卸载时调用，只影响「还没发出去」的那一次。
-    function cancelAutoSend(announce) {
-      if (autoSession !== undefined) autoSession.cancelled = true
-      if (autoSendTimer !== undefined) { clearTimeout(autoSendTimer); autoSendTimer = undefined }
-      if (pendingAutoSend) {
-        pendingAutoSend = false
-        clearHint()
-        if (announce) showHint('已取消自动发送。', 'autosend')
-      }
-    }
-
-    // 一次由本插件发起的录音：记录下来，等它变成 idle（整行消失）再决定发不发。
-    function watchDictation() {
-      if (dictationWatcher !== undefined) { clearInterval(dictationWatcher); dictationWatcher = undefined }
-      const session = { sawTranscribing: false, cancelled: false }
+    function watchDictation(session) {
+      stopWatching()
       autoSession = session
       dictationWatcher = setInterval(() => {
-        if (autoSession !== session) return
-        const row = document.querySelector('[data-voice-activity]')
-        if (row === null) {
-          stopWatching()
-          if (session.cancelled || !session.sawTranscribing || !autoSend) return
-          scheduleAutoSend()
+        if (autoSession !== session) { stopWatching(); return }
+        if (!autoSend || !sameComposer(session)) { cancelAutoSend(false); return }
+        const row = voiceRow(session.root)
+        if (row) {
+          const phase = row.getAttribute('data-voice-activity')
+          if (phase === 'feedback') { cancelAutoSend(false); return }
+          if (phase === 'transcribing') {
+            const input = session.getInput()
+            if (!input || !Number.isFinite(input.draftRev)) { cancelAutoSend(false); return }
+            // Freeze the baseline once. Upstream may insert the transcript while
+            // the row still says "transcribing"; advancing this baseline on every
+            // poll would then mistake that insertion for a pre-existing edit.
+            if (!session.sawTranscribing) {
+              session.sawTranscribing = true
+              session.beforeRev = input.draftRev
+            }
+          }
           return
         }
-        const phase = row.getAttribute('data-voice-activity')
-        if (phase === 'transcribing') session.sawTranscribing = true
+
+        stopWatching()
+        if (!session.sawTranscribing || !Number.isFinite(session.beforeRev)) {
+          autoSession = undefined
+          return
+        }
+        const input = session.getInput()
+        if (!input || !Number.isFinite(input.draftRev) || input.draftRev <= session.beforeRev || !hasDraft(input)) {
+          autoSession = undefined
+          showHint('未确认识别结果已插入，未自动发送。', 'status')
+          return
+        }
+        session.insertedRev = input.draftRev
+        session.insertedDraft = input.draft
+        session.insertedAttachments = attachmentKey(input)
+        scheduleAutoSend(session)
       }, 100)
       if (dictationWatcher && typeof dictationWatcher.unref === 'function') dictationWatcher.unref()
     }
@@ -232,6 +371,38 @@ window.__ModuleLoader__.load({
       left: 0, middle: 1, right: 2, back: 3, forward: 4,
     }
     const MOUSE_LABELS = { 0: 'Mouse1', 1: 'Mouse2', 2: 'Mouse3', 3: 'Mouse4', 4: 'Mouse5' }
+
+    // 官方快捷键目录（@deepseek-ai/dsh-client-shortcuts）只认 event.code：
+    // 主键区 KeyX/DigitX/F1–F24 加一张命名键/符号键表。这里把本插件保存的写法
+    // 映射成官方 binding；映射不了的（小键盘、Home/End/PgUp/PgDn/Ins、表外符号）
+    // 返回 null，冲突检查对它们保持沉默——说不出确切结果就不要编一个。
+    const OFFICIAL_CODES = {
+      ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight',
+      Delete: 'Delete', Backspace: 'Backspace', Tab: 'Tab', Enter: 'Enter', ' ': 'Space',
+      '/': 'Slash', ',': 'Comma', '.': 'Period', '\\': 'Backslash', '`': 'Backquote',
+      '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight',
+      ';': 'Semicolon', "'": 'Quote',
+    }
+    // Shift+符号录下来的是打出来的字符（? = / 键加 Shift），映射回同一枚物理键。
+    for (const [base, shifted] of Object.entries(SHIFTED)) {
+      if (OFFICIAL_CODES[base] !== undefined) OFFICIAL_CODES[shifted] = OFFICIAL_CODES[base]
+    }
+    function toOfficialBinding(binding) {
+      if (!binding || binding.mouse !== undefined || binding.code !== undefined) return null
+      const key = binding.key
+      let code
+      if (/^[a-z]$/u.test(key)) code = 'Key' + key.toUpperCase()
+      else if (/^[0-9]$/u.test(key)) code = 'Digit' + key
+      else if (/^f([1-9]|1[0-2])$/iu.test(key)) code = key.toUpperCase()
+      else code = OFFICIAL_CODES[key]
+      if (code === undefined) return null
+      const modifiers = []
+      if (binding.ctrl) modifiers.push('control')
+      if (binding.meta) modifiers.push('meta')
+      if (binding.alt) modifiers.push('alt')
+      if (binding.shift) modifiers.push('shift')
+      return { code, modifiers }
+    }
     const FUNCTION_KEY = /^f([1-9]|1[0-2])$/u
     // 反向表：录制按键时要先把浏览器报的 event 变回可保存的写法。
     const NAME_BY_KEY = (() => {
@@ -289,17 +460,27 @@ window.__ModuleLoader__.load({
       if (typeof text !== 'string') return { error: '键位必须是文本' }
       // 空值是有意义的：表示不绑定任何键（网页版的默认状态）。
       if (text.trim() === '') return { binding: null }
-      // 「num+」本身带加号，会撞上分隔符，先换成不含 + 的写法。
-      const source = text
+      // 「num+」和主键区「+」本身都带加号，先换成不含分隔符的写法。
+      // 主键区加号可写成 ctrl++ 或 ctrl+plus。
+      const source = text.trim()
         .replace(/num\+/giu, 'numadd')
         .replace(/num-/giu, 'numsub')
         .replace(/num\*/giu, 'nummul')
         .replace(/num\//giu, 'numdiv')
         .replace(/num\./giu, 'numdot')
+        .replace(/\+\s*$/u, ' plus ')
       const parts = source.split('+').map((part) => part.trim().toLowerCase()).filter(Boolean)
       if (parts.length === 0) return { error: '键位不能为空' }
       const binding = { key: '', ctrl: false, meta: false, alt: false, shift: false }
+      let hasMainKey = false
       for (const part of parts) {
+        const modifier = part === 'primary' || part === 'ctrl' || part === 'control'
+          || part === 'meta' || part === 'cmd' || part === 'command' || part === '⌘'
+          || part === 'alt' || part === 'option' || part === 'shift'
+        if (!modifier) {
+          if (hasMainKey) return { error: '一个快捷键只能有一个非修饰键，请检查 + 连接符' }
+          hasMainKey = true
+        }
         if (part === 'primary') {
           if (IS_MAC) binding.meta = true
           else binding.ctrl = true
@@ -312,6 +493,7 @@ window.__ModuleLoader__.load({
         else if (MOUSE_KEYS[part] !== undefined) binding.mouse = MOUSE_KEYS[part]
         else if (NUMPAD_KEYS[part] !== undefined) binding.code = NUMPAD_KEYS[part]
         else if (NAMED_KEYS[part] !== undefined) binding.key = NAMED_KEYS[part]
+        else if (part === 'plus') binding.key = '+'
         else if (/^[a-z0-9]$/u.test(part)) binding.key = part
         else if (part.length === 1 && SYMBOL_KEY.test(part)) binding.key = part
         else return { error: '看不懂这个按键：' + part }
@@ -322,9 +504,13 @@ window.__ModuleLoader__.load({
       // 每个键位都必须带 Ctrl / Alt / ⌘：Shift 单独当修饰键只会命中正常打字（Shift+字母、
       // Shift+符号），而裸按功能键或符号键也会和编辑器、浏览器自带行为撞车。
       // 例外是鼠标侧键（4 后退 / 5 前进）：它们平时什么都不做，单按没有冲突。
-      const sideButton = binding.mouse !== undefined && binding.mouse >= 3
-      if (!sideButton && !(binding.ctrl || binding.meta || binding.alt)) {
-        return { error: '键位必须带 Ctrl、Alt 或 ⌘；Shift 不算，光按会和打字/快捷键冲突（鼠标侧键可以单按）' }
+      // 桌面壳里右键（mouse3）同样闲置，允许单按；配套在触发后吞掉 contextmenu，
+      // 否则右键一按菜单就弹出来。网页版仍要求右键配修饰键（浏览器要留着开菜单）。
+      const bareMouse = binding.mouse !== undefined
+        && (binding.mouse >= 3 || (binding.mouse === 2 && !IS_WEB))
+      if (!bareMouse && !(binding.ctrl || binding.meta || binding.alt)) {
+        return { error: '键位必须带 Ctrl、Alt 或 ⌘；Shift 不算，光按会和打字/快捷键冲突（'
+          + (IS_WEB ? '鼠标侧键可以单按' : '鼠标侧键、右键可以单按') + '）' }
       }
       if (IS_WEB) {
         const reserved = browserReserved(binding)
@@ -408,10 +594,10 @@ window.__ModuleLoader__.load({
     // 留空表示不绑定（功能停用，但也绝不抢键）。
     const PLATFORM_DEFAULT_RAW = ''
     const resolveRaw = (text) => (typeof text === 'string' && text.trim() !== '' ? text : PLATFORM_DEFAULT_RAW)
-    const SETUP_TEXT = '尚未设置快捷键，语音输入快捷键暂不可用。请点击下方输入框，按下所需的组合（支持鼠标侧键），然后点击「保存」。'
+    const SETUP_TEXT = '尚未设置快捷键，语音输入快捷键暂不可用。点击下方输入框录制组合（支持鼠标侧键），或点「手动输入」直接书写键位，然后点击「保存」。'
     const PLATFORM_NOTICE = IS_WEB
-      ? '目前没有绑定快捷键，网页版默认也不绑定：浏览器自身占用了大量组合键（如 Ctrl+W、Ctrl+T、Ctrl+Tab、F5、F11、F12 等），默认绑一个很容易冲突。需要的话，点上方输入框重新录制一个组合键并保存。'
-      : '目前没有绑定快捷键。点上方输入框录制一个组合键并保存，之后就会生效。'
+      ? '当前未绑定快捷键。网页版默认不绑定：浏览器自身占用大量组合键（如 Ctrl+W、Ctrl+T、Ctrl+Tab、F5、F11、F12 等），预置组合极易冲突。如需使用，请录制或手动输入键位并保存。'
+      : '当前未绑定快捷键。录制或手动输入键位并保存后即会生效。'
 
     // The dictation UI lives in this bundle. Its browser half mounts a Remote
     // namespace service, and that service is the only client-side proof that the
@@ -524,7 +710,7 @@ window.__ModuleLoader__.load({
     }
     function showHint(text, kind) {
       hintText = text
-      hintKind = kind === 'autosend' ? 'autosend' : 'dependency'
+      hintKind = kind === 'autosend' || kind === 'status' ? kind : 'dependency'
       emitHint()
       if (hintTimer) clearTimeout(hintTimer)
       hintTimer = setTimeout(() => {
@@ -582,6 +768,28 @@ window.__ModuleLoader__.load({
         return () => labelListeners.delete(bump)
       }, [])
       return hotkeyLabel
+    }
+
+    // 官方快捷键目录冲突提示（读 @deepseek-ai/dsh-client-shortcuts 的活数据）。
+    // '' = 没有冲突或无法判断；非空 = 给用户看的一句话。只提示，不拦截：
+    // 键位仍按原样生效，冲突时两边都会响应，换不换键由用户决定。
+    let conflictText = ''
+    const conflictListeners = new Set()
+    function setConflictText(next) {
+      const text = typeof next === 'string' ? next : ''
+      if (text === conflictText) return
+      conflictText = text
+      for (const listener of conflictListeners) {
+        try { listener() } catch (error) { /* ignore */ }
+      }
+    }
+    function useConflictText() {
+      const [, bump] = React.useReducer((x) => x + 1, 0)
+      React.useEffect(() => {
+        conflictListeners.add(bump)
+        return () => conflictListeners.delete(bump)
+      }, [])
+      return conflictText
     }
 
     /**
@@ -726,6 +934,7 @@ window.__ModuleLoader__.load({
     function ConfigPage() {
       const form = useSharedForm()
       const dep = useDependency()
+      const conflict = useConflictText()
       let snap
       try { snap = form ? form.getSnapshot() : undefined } catch (error) { snap = undefined }
       const raw = resolveRaw(snap && snap.value ? snap.value.hotkey : undefined)
@@ -740,8 +949,19 @@ window.__ModuleLoader__.load({
       const current = friendlyText(raw)
       const effective = parseHotkey(raw)
       const [text, setText] = React.useState(current)
-      const [state, setState] = React.useState('')
+      const [state, setStateRaw] = React.useState('')
+      // 提示行的红字：显式传第二参优先，否则按已知的错误话术判断。
+      // 成功/中性提示保持默认色，红字只留给出错和被拒的输入。
+      const [stateBad, setStateBad] = React.useState(false)
+      const setState = (next, bad) => {
+        setStateRaw(next)
+        setStateBad(bad === true || (bad === undefined
+          && (next.startsWith('无法使用') || next.startsWith('这个') || next.startsWith('请先') || next.includes('失败'))))
+      }
       const [recording, setRecording] = React.useState(false)
+      // 手动输入模式：默认关。录制框默认只收真实按键；有的键不好按出来
+      // （小键盘、组合太长），允许切到手动直接写键位文本。
+      const [manual, setManual] = React.useState(false)
       const [delayText, setDelayText] = React.useState(String(clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)))
       const savedDelay = clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)
       React.useEffect(() => { setDelayText(String(savedDelay)) }, [savedDelay])
@@ -782,6 +1002,9 @@ window.__ModuleLoader__.load({
           if (event.key === 'Escape') {
             setText(current)
             setState('已取消')
+            setRecording(false)
+            recordingHotkey = false
+            if (event.target && typeof event.target.blur === 'function') event.target.blur()
             return
           }
           const raw = eventToHotkey(event, false)
@@ -792,8 +1015,12 @@ window.__ModuleLoader__.load({
           accept(raw, false)
         }
         const onMouse = (event) => {
-          // 裸左键留给界面自己用（取消、切页）。
-          if (event.button === 0 && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) return
+          // 裸左键留给界面自己用（取消、切页），但要说清楚为什么不录，
+          // 否则按了左键界面毫无反应，像是坏了。
+          if (event.button === 0 && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+            setState('左键留给界面点击，不能单独作为快捷键；要配修饰键使用（如 ctrl+mouse1）。', true)
+            return
+          }
           event.preventDefault()
           event.stopPropagation()
           const raw = eventToHotkey(event, true)
@@ -813,6 +1040,11 @@ window.__ModuleLoader__.load({
         }
       }, [recording])
       if (!form) return React.createElement('p', null, '配置尚未就绪，请稍后刷新。')
+      const mutate = async (ops) => {
+        let latest
+        try { latest = form.getSnapshot() } catch (error) { latest = snap }
+        return form.mutate(ops, latest && latest.revision)
+      }
       const save = async () => {
         const parsed = parseHotkeyDetailed(text)
         if (parsed.error !== undefined) {
@@ -820,22 +1052,35 @@ window.__ModuleLoader__.load({
           return
         }
         setState('保存中…')
-        const ok = await form.mutate([{ op: 'set', path: ['hotkey'], value: text }], snap && snap.revision)
-        setState(ok ? '已保存，立即生效。' : '保存失败，请重试。')
+        try {
+          const ok = await mutate([{ op: 'set', path: ['hotkey'], value: text }])
+          setState(ok ? '已保存，立即生效。' : '保存失败，请重试。')
+        } catch (error) {
+          setState('保存失败，请重试。')
+        }
       }
       const reset = async () => {
         setState('保存中…')
         const parsed = parseHotkeyDetailed(savedDefault)
         const value = parsed.error !== undefined || parsed.binding === null ? '' : savedDefault
-        const ok = await form.mutate([{ op: 'set', path: ['hotkey'], value }], snap && snap.revision)
-        setText(value === '' ? '' : friendlyText(value))
-        setState(ok
-          ? (value === '' ? '已清空：无默认键位，当前未绑定。' : '已恢复默认键位，立即生效。')
-          : '保存失败，请重试。')
+        try {
+          const ok = await mutate([{ op: 'set', path: ['hotkey'], value }])
+          if (ok) setText(value === '' ? '' : friendlyText(value))
+          setState(ok
+            ? (value === '' ? '已清空：无默认键位，当前未绑定。' : '已恢复默认键位，立即生效。')
+            : '保存失败，请重试。')
+        } catch (error) {
+          setState('保存失败，请重试。')
+        }
       }
       const setAutoSendOptions = async (key, value) => {
-        const ok = await form.mutate([{ op: 'set', path: [key], value }], snap && snap.revision)
-        setState(ok ? '已保存，立即生效。' : '保存失败，请重试。')
+        setState('保存中…')
+        try {
+          const ok = await mutate([{ op: 'set', path: [key], value }])
+          setState(ok ? '已保存，立即生效。' : '保存失败，请重试。')
+        } catch (error) {
+          setState('保存失败，请重试。')
+        }
       }
       const setAsDefault = async () => {
         const parsed = parseHotkeyDetailed(text)
@@ -844,21 +1089,51 @@ window.__ModuleLoader__.load({
           return
         }
         setState('保存中…')
-        const ok = await form.mutate([{ op: 'set', path: ['defaultHotkey'], value: text }], snap && snap.revision)
-        setState(ok ? '已设为默认键位；「恢复默认」会回到它。' : '保存失败，请重试。')
+        try {
+          const ok = await mutate([{ op: 'set', path: ['defaultHotkey'], value: text }])
+          setState(ok ? '已设为默认键位；「恢复默认」会回到它。' : '保存失败，请重试。')
+        } catch (error) {
+          setState('保存失败，请重试。')
+        }
+      }
+      // 一键回到未绑定：等于保存空值，与「恢复默认」在没设过默认时的行为一致。
+      const clear = async () => {
+        setState('保存中…')
+        try {
+          const ok = await mutate([{ op: 'set', path: ['hotkey'], value: '' }])
+          if (ok) setText('')
+          setState(ok ? '已清空：当前未绑定。' : '保存失败，请重试。')
+        } catch (error) {
+          setState('保存失败，请重试。')
+        }
       }
       const inputProps = {
         value: text,
-        readOnly: true,
-        onChange: () => {},
-        onFocus: () => {
-          setRecording(true)
-          setState('按下所需组合（Esc 取消）')
-        },
-        onBlur: () => setRecording(false),
+        readOnly: !manual,
+        'aria-label': '快捷键录制框',
+        // 手动输入：每次键入都过一遍解析，格式错了立刻说，不等到保存。
+        onChange: manual
+          ? (event) => {
+            const next = event && event.target && typeof event.target.value === 'string' ? event.target.value : ''
+            setText(next)
+            if (next.trim() === '') { setState(''); return }
+            const parsed = parseHotkeyDetailed(next)
+            setState(parsed.error !== undefined ? '无法使用：' + parsed.error : '写法可用，点「保存」生效。')
+          }
+          : () => {},
+        onFocus: manual
+          ? undefined
+          : () => {
+            setRecording(true)
+            setState('按下所需组合（Esc 取消）')
+          },
+        onBlur: manual ? undefined : () => setRecording(false),
         spellCheck: false,
-        title: '点击后按下所需组合',
-        style: { width: '240px', fontFamily: 'monospace', marginRight: '8px', cursor: 'pointer' },
+        title: manual ? '直接输入键位，例如 ctrl+alt+P' : '点击后按下所需组合',
+        style: {
+          width: '240px', fontFamily: 'monospace', marginRight: '8px',
+          cursor: manual ? 'text' : 'pointer',
+        },
       }
       const input = Primitives.Input
         ? React.createElement(Primitives.Input, inputProps)
@@ -888,6 +1163,7 @@ window.__ModuleLoader__.load({
       // 自动发送：默认关闭。延时发送期间按 Esc 能取消，文案里写明。
       const autoSendOn = Boolean(snap && snap.value && snap.value.autoSend === true)
       const autoSendDelay = clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)
+      const autoSendBusy = snap && snap.value && snap.value.autoSendBusy === 'enter' ? 'enter' : 'queue'
       const autoSendBlock = React.createElement('div', {
         style: {
           marginTop: '14px', padding: '10px 12px', borderRadius: '8px',
@@ -895,20 +1171,29 @@ window.__ModuleLoader__.load({
           fontSize: '13px',
         },
       },
-        React.createElement('label', {
-          style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' },
+        // 一行三等分（顺序 1/2/3）：发送方式 | 延时 | 复选框+文字。
+        React.createElement('div', {
+          style: { marginTop: '8px', display: 'flex', alignItems: 'center', gap: '12px' },
         },
-          React.createElement('input', {
-            type: 'checkbox',
-            checked: autoSendOn,
-            onChange: (event) => { void setAutoSendOptions('autoSend', event.target.checked) },
-          }),
-          '识别完成后自动发送'),
-        autoSendOn
-          ? React.createElement('div', {
-            style: { marginTop: '8px', display: 'flex', alignItems: 'center', gap: '8px' },
+          React.createElement('label', {
+            style: { flex: '1 1 0', display: 'flex', alignItems: 'center', gap: '6px', lineHeight: 1, minWidth: 0 },
           },
-            '延时：',
+            '发送方式：',
+            React.createElement('select', {
+              value: autoSendBusy,
+              'aria-label': '自动发送方式',
+              disabled: !autoSendOn,
+              onChange: (event) => {
+                void setAutoSendOptions('autoSendBusy', event.target.value === 'enter' ? 'enter' : 'queue')
+              },
+              style: { flex: '1 1 auto', height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box', minWidth: 0 },
+            },
+              React.createElement('option', { value: 'queue' }, '排队发送'),
+              React.createElement('option', { value: 'enter' }, '插队发送'))),
+          React.createElement('label', {
+            style: { flex: '1 1 0', display: 'flex', alignItems: 'center', gap: '6px', lineHeight: 1, minWidth: 0 },
+          },
+            '发送延时：',
             React.createElement('input', {
               type: 'number',
               min: 0,
@@ -916,6 +1201,7 @@ window.__ModuleLoader__.load({
               step: 1,
               value: delayText,
               'aria-label': '自动发送延时秒数',
+              disabled: !autoSendOn,
               onChange: (event) => {
                 const next = event.target.value
                 setDelayText(next)
@@ -936,16 +1222,29 @@ window.__ModuleLoader__.load({
                 setDelayText(String(clamped))
                 if (clamped !== autoSendDelay) void setAutoSendOptions('autoSendDelay', clamped)
               },
-              style: { width: '90px', padding: '4px 8px', borderRadius: '6px' },
+              style: { flex: '1 1 auto', width: '60px', height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box', minWidth: 0 },
             }),
-            '秒（0 = 立即发送，最长 ' + MAX_AUTO_SEND_DELAY + ' 秒）')
-          : null,
+            '秒'),
+          React.createElement('label', {
+            style: { flex: '1 1 0', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', cursor: 'pointer', fontSize: '13px', lineHeight: 1, minWidth: 0 },
+          },
+            React.createElement('input', {
+              type: 'checkbox',
+              checked: autoSendOn,
+              'aria-label': '识别完成后自动发送',
+              onChange: (event) => { void setAutoSendOptions('autoSend', event.target.checked) },
+            }),
+            '启用')),
         React.createElement('p', {
           style: { margin: '8px 0 0', fontSize: '12px', lineHeight: 1.6, opacity: 0.75 },
         }, autoSendOn
-          ? (autoSendDelay > 0
-            ? '识别完成 ' + autoSendDelay + ' 秒后自动发送；延时期间按 Esc 可取消本次发送。录音被取消、未识别出文本、或因草稿变动导致插入失败时不发送。'
-            : '识别完成后立即发送。录音被取消、未识别出文本、或因草稿变动导致插入失败时不发送。')
+          ? ((autoSendDelay > 0
+            ? '识别完成 ' + autoSendDelay + ' 秒后自动发送（0 = 立即，最长 ' + MAX_AUTO_SEND_DELAY + ' 秒）；延时期间按 Esc 可取消本次发送。'
+            : '识别完成后立即发送（最长延时 ' + MAX_AUTO_SEND_DELAY + ' 秒）。')
+            + '录音被取消、未识别出文本、或因草稿变动导致插入失败时不发送。'
+            + (autoSendBusy === 'enter'
+              ? '插队发送在繁忙时模拟按一次回车；要真正插队，需把 DSH 设置「繁忙时的发送行为」设为「插话发送」，否则等同排队。'
+              : '排队发送在繁忙时进入消息队列。'))
           : '未勾选时，识别结果仅插入输入框，发送由用户按下回车决定。'),
       )
       return React.createElement('div', null,
@@ -962,10 +1261,28 @@ window.__ModuleLoader__.load({
             effective !== null && effective !== undefined
               ? displayHotkey(effective)
               : (raw === '' ? '未绑定（已停用）' : '(无效)'))),
+        conflict === ''
+          ? null
+          : React.createElement('p', {
+            role: 'alert',
+            style: { margin: '0 0 8px', color: DANGER, fontSize: '13px', lineHeight: 1.6 },
+          }, '⚠ ' + conflict),
         React.createElement('p', { style: { margin: '0 0 8px', opacity: 0.85 } },
           '默认键位：', React.createElement('code', null, defaultLabel === '' ? '未设置' : defaultLabel)),
-        React.createElement('div', null, input, button('保存', save),
-          button('设为默认', setAsDefault), button('恢复默认', reset)),
+        React.createElement('div', null, input,
+          hintButton(manual ? '回到录制' : '手动输入', () => {
+            const next = !manual
+            setManual(next)
+            setRecording(false)
+            setState(next
+              ? '已切换为手动输入：直接输入键位写法，点「保存」生效。'
+              : '已切回录制：点击输入框后按下所需组合。')
+          }, 'brand'),
+          button('保存', save),
+          button('设为默认', setAsDefault), button('恢复默认', reset), button('清空', clear)),
+        React.createElement('p', { style: { margin: '0 0 8px', opacity: 0.85, fontSize: '13px' } },
+          '鼠标键规则：mouse4、mouse5（后退/前进）可单按；'
+          + (IS_WEB ? '网页版里左/中/右键都需配修饰键。' : '桌面版里右键（mouse3）也可单按；左/中键需配修饰键。')),
         autoSendBlock,
         raw === ''
           ? React.createElement('p', {
@@ -973,17 +1290,54 @@ window.__ModuleLoader__.load({
             style: { margin: '12px 0 0', padding: '10px 12px', borderRadius: '8px', fontSize: '13px', lineHeight: 1.6, background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.12))', color: 'var(--dsw-alias-label-secondary, #9aa0a6)' },
           }, PLATFORM_NOTICE)
           : null,
-        React.createElement('p', { style: { opacity: 0.7, fontSize: '12px', margin: '8px 0 0' } },
-          '点击输入框后按下所需组合（支持鼠标键）；Esc 取消录制，点击「保存」后生效。留空表示不绑定。'
-          + '写法为修饰键加一个按键，以 + 连接；修饰键：' + (IS_MAC ? 'meta（⌘）、ctrl、alt（⌥）、shift' : 'ctrl、alt、shift、meta')
-          + '，其中每个键位必须包含 ctrl、alt 或 meta 之一（Shift 仅作叠加）。'
-          + '可用按键：F1–F12、字母、数字、符号键、方向键、Home/End、PgUp/PgDn、Ins/Del、空格、Tab、Enter；'
-          + '小键盘写 num1–num0、num+ num- num* num/ num.；'
-          + '鼠标写 mouse1–mouse5（1 左、2 中、3 右、4 后退、5 前进，亦可写 middle/back/forward），其中 mouse4、mouse5 可单独使用，其余需配修饰键；'
-          + (IS_WEB ? '网页版另拒绝浏览器保留的组合（如 Ctrl+W、Ctrl+T、Ctrl+Tab、F5、F11、F12）。' : '')
-          + (IS_WEB ? '' : '本机不预置默认键位，首次使用需自行设置；「设为默认」保存的键位，可由「恢复默认」回退。')),
-        state === '' ? null : React.createElement('p', { style: { margin: '8px 0 0' } }, state),
+        state === ''
+          ? null
+          : React.createElement('p', {
+            role: stateBad ? 'alert' : 'status',
+            style: { margin: '8px 0 0', color: stateBad ? DANGER : undefined },
+          }, state),
       )
+    }
+
+    // Minimal focus management for the two plugin-owned modal dialogs. Recording
+    // a hotkey consumes Escape first; a second Escape closes the dialog.
+    function useModalDialog(active, onClose, containerRef) {
+      const closeRef = React.useRef(onClose)
+      closeRef.current = onClose
+      React.useEffect(() => {
+        if (!active) return undefined
+        const previous = document.activeElement
+        const node = containerRef.current
+        const focusable = node && typeof node.querySelectorAll === 'function'
+          ? Array.from(node.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex="0"]'))
+          : []
+        const first = focusable[0] || node
+        if (first && typeof first.focus === 'function') first.focus()
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            if (recordingHotkey) return
+            event.preventDefault()
+            event.stopPropagation()
+            closeRef.current()
+            return
+          }
+          if (event.key !== 'Tab' || focusable.length === 0) return
+          const current = document.activeElement
+          const at = focusable.indexOf(current)
+          if (event.shiftKey && (at <= 0)) {
+            event.preventDefault()
+            focusable[focusable.length - 1].focus()
+          } else if (!event.shiftKey && (at === focusable.length - 1 || at < 0)) {
+            event.preventDefault()
+            focusable[0].focus()
+          }
+        }
+        window.addEventListener('keydown', onKey, true)
+        return () => {
+          window.removeEventListener('keydown', onKey, true)
+          if (previous && previous.isConnected !== false && typeof previous.focus === 'function') previous.focus()
+        }
+      }, [active, containerRef])
     }
 
     /**
@@ -1019,6 +1373,7 @@ window.__ModuleLoader__.load({
           }
           setPending(raw)
           setSetupNote('已记下 ' + displayHotkey(parsed.binding) + '，点「保存」生效。')
+          setListening(false)
         }
         const onKey = (event) => {
           event.preventDefault()
@@ -1026,6 +1381,9 @@ window.__ModuleLoader__.load({
           if (event.key === 'Escape') {
             setPending('')
             setSetupNote('已取消')
+            setListening(false)
+            recordingHotkey = false
+            if (event.target && typeof event.target.blur === 'function') event.target.blur()
             return
           }
           const raw = eventToHotkey(event, false)
@@ -1055,10 +1413,15 @@ window.__ModuleLoader__.load({
           window.removeEventListener('mousedown', onMouse, true)
         }
       }, [listening])
-      const closeSetup = () => {
-        setSetupClosed(true)
+      const dialogRef = React.useRef(null)
+      const dialogOpen = missing ? !closed : unbound && !setupClosed
+      const dismissDialog = () => {
+        if (missing) setClosed(true)
+        else setSetupClosed(true)
         if (typeof props.onDismiss === 'function') props.onDismiss()
       }
+      useModalDialog(dialogOpen, dismissDialog, dialogRef)
+      const closeSetup = dismissDialog
       const saveSetup = async () => {
         const form = sharedForm
         if (!form) {
@@ -1071,16 +1434,21 @@ window.__ModuleLoader__.load({
           return
         }
         setSetupBusy(true)
-        let snap
-        try { snap = form.getSnapshot() } catch (error) { snap = undefined }
-        const ok = await form.mutate([{ op: 'set', path: ['hotkey'], value: pending }], snap && snap.revision)
-        setSetupBusy(false)
-        if (ok) {
-          setSetupClosed(true)
-          if (typeof props.onDismiss === 'function') props.onDismiss()
-          return
+        try {
+          let snap
+          try { snap = form.getSnapshot() } catch (error) { snap = undefined }
+          const ok = await form.mutate([{ op: 'set', path: ['hotkey'], value: pending }], snap && snap.revision)
+          if (ok) {
+            setSetupClosed(true)
+            if (typeof props.onDismiss === 'function') props.onDismiss()
+            return
+          }
+          setSetupNote('保存失败，请重试。')
+        } catch (error) {
+          setSetupNote('保存失败，请重试。')
+        } finally {
+          setSetupBusy(false)
         }
-        setSetupNote('保存失败，请重试。')
       }
       if (!missing) {
         if (!unbound || setupClosed) return null
@@ -1095,6 +1463,8 @@ window.__ModuleLoader__.load({
           },
         },
           React.createElement('div', {
+            ref: dialogRef,
+            tabIndex: -1,
             style: {
               position: 'relative',
               width: '420px', maxWidth: 'calc(100vw - 32px)', padding: '20px 22px',
@@ -1212,6 +1582,8 @@ window.__ModuleLoader__.load({
         },
       },
         React.createElement('div', {
+          ref: dialogRef,
+          tabIndex: -1,
           style: {
             position: 'relative',
             width: '420px', maxWidth: 'calc(100vw - 32px)', padding: '20px 22px',
@@ -1387,31 +1759,51 @@ window.__ModuleLoader__.load({
      * A small pill in the composer toolbar: the configured key, so the hotkey is
      * visible while the plugin is running. Red once dictation is known missing.
      */
-    function ShortcutBadge() {
+    function ShortcutBadge(props) {
       const dep = useDependency()
       const label = useHotkeyLabel()
+      const conflict = useConflictText()
       const [hover, setHover] = React.useState(false)
+      const anchorRef = React.useRef(null)
+      const latest = React.useRef({})
+      const hasSession = Boolean(props && props.sessionId !== undefined && typeof props.useInput === 'function')
+      // Slot standardProps are stable for a mounted slot. The dummy keeps older
+      // shells and isolated tests renderable without the conversation facade.
+      const useInput = hasSession ? props.useInput : () => undefined
+      const input = useInput((value) => value)
+      latest.current = { input, inputActions: props && props.inputActions }
+      React.useEffect(() => {
+        if (!hasSession) return undefined
+        return registerComposer(props, anchorRef, latest)
+      }, [hasSession, props && props.sessionId, anchorRef, latest])
       const missing = dep.settled && dep.ready === false
       const unbound = label === '未绑定'
-      const colour = missing || unbound ? DANGER : 'var(--dsw-alias-label-tertiary, #9aa0a6)'
+      const invalid = label === '配置无效'
+      const unavailable = missing || unbound || invalid
+      const colour = unavailable ? DANGER : 'var(--dsw-alias-label-tertiary, #9aa0a6)'
       return React.createElement('button', {
+        ref: anchorRef,
         type: 'button',
         onClick: missing ? openVoicePlugin : openPluginDetails,
-        'data-unbound': unbound ? 'true' : undefined,
+        onFocus: () => noteComposer(props && props.sessionId),
+        onMouseDown: () => noteComposer(props && props.sessionId),
+        'data-unbound': unbound || invalid ? 'true' : undefined,
         onMouseEnter: () => setHover(true),
         onMouseLeave: () => setHover(false),
         title: missing
           ? '语音插件未启用，快捷键暂不可用（点击查看「语音输入」）'
           : unbound
             ? '尚未设置快捷键，语音输入快捷键暂不可用（点击设置）'
-            : '语音快捷键：' + label + '（点击修改）',
-        'aria-label': unbound ? '语音快捷键 未绑定（点击设置）' : '语音快捷键 ' + label,
+            : invalid
+              ? '键位配置无效，快捷键暂不可用（点击重新设置）'
+              : '语音快捷键：' + label + (conflict === '' ? '' : '；' + conflict) + '（点击修改）',
+        'aria-label': unbound || invalid ? '语音快捷键 ' + label + '（点击设置）' : '语音快捷键 ' + label,
         style: {
           display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
           width: '24px', height: '22px', padding: 0,
           border: 'none', borderRadius: '6px', cursor: 'pointer',
           background: hover ? 'var(--dsw-alias-bg-layer-2, rgba(255, 255, 255, 0.08))' : 'transparent',
-          color: colour, opacity: missing || unbound ? 1 : 0.85,
+          color: colour, opacity: unavailable ? 1 : 0.85,
         },
       }, React.createElement('svg', {
         width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
@@ -1440,7 +1832,7 @@ window.__ModuleLoader__.load({
       if (hint === null) return null
       // 倒计时和「已取消」借同一个通道显示，但它们不是「语音插件缺失」：
       // 只出文字，不挂启用/打开插件这类动作。
-      if (kindOfHint === 'autosend') {
+      if (kindOfHint === 'autosend' || kindOfHint === 'status') {
         return React.createElement('div', {
           role: 'status',
           style: {
@@ -1493,147 +1885,214 @@ window.__ModuleLoader__.load({
       )
     }
 
+    let disposePreviousApply
+    let diagnosticOwner
+    function disposeHandle(handle) {
+      try {
+        if (typeof handle === 'function') handle()
+        else if (handle && typeof handle.dispose === 'function') handle.dispose()
+      } catch (error) {
+        /* already disposed */
+      }
+    }
+
     return {
       apply(ctx) {
-        appCtx = ctx
-        // 上一次卸载时可能留着提示文字或待发计时，先清干净再接管。
+        // A repeated apply must not leave two global listeners or let an old
+        // cleanup tear down the new runtime.
+        if (disposePreviousApply) disposePreviousApply()
         clearHint()
-        if (autoSendTimer !== undefined) { clearTimeout(autoSendTimer); autoSendTimer = undefined }
-        pendingAutoSend = false
-        autoSession = undefined
-        let binding = parseHotkey(PLATFORM_DEFAULT_RAW)
-        setHotkeyLabel(binding === null ? '未绑定' : displayHotkey(binding))
+        cancelAutoSend(false)
+        appCtx = ctx
+        const owner = {}
+        const ownMonitor = createDependencyMonitor(ctx)
+        monitor = ownMonitor
+        let binding = null
+        // 键位变化后重算冲突提示；官方服务不可用时保持为空操作。
+        let refreshConflicts = () => {}
+        setHotkeyLabel('未绑定')
         let mode = 'default'
-        // No DevTools here, so the window title carries the outcome for a human to read.
+        let currentMode = 'default'
+        let cleaned = false
+        const cleanups = []
+        const addCleanup = (dispose) => { if (typeof dispose === 'function') cleanups.push(dispose) }
+
+        const publish = (nextMode) => {
+          if (typeof nextMode === 'string') currentMode = nextMode
+          const state = ownMonitor.state
+          diagnosticOwner = owner
+          window.__voiceHotkey = {
+            mode: currentMode,
+            hotkey: binding === null ? hotkeyLabel : displayHotkey(binding),
+            dependency: state.ready === true,
+            dependencyState: { ready: state.ready === true, settled: state.settled, changes: state.changes },
+            toggle: () => toggle(currentComposer()),
+          }
+        }
         const mark = (nextMode) => {
           if (typeof nextMode === 'string') mode = nextMode
           try {
-            const state = monitor.state
+            const state = ownMonitor.state
             const flag = state.settled && state.ready === false ? '-nodep' : ''
             document.title = document.title.replace(/\s*·voice:[a-z-]+/u, '') + ' ·voice:' + mode + flag
           } catch (error) {
             /* ignore */
           }
         }
-
-        // 语音插件能不能用交给监测模块判断；这里只负责启停它，并在状态变化时刷新标题。
-        monitor = createDependencyMonitor(ctx)
-        ctx.effect(() => {
-          const off = monitor.subscribe(() => {
-            if (monitor.state.ready === true) clearHint()
-            mark()
-          })
-          const stop = monitor.start()
-          mark()
-          return () => {
-            off()
-            stop()
+        const cleanup = () => {
+          if (cleaned) return
+          cleaned = true
+          for (let at = cleanups.length - 1; at >= 0; at -= 1) {
+            try { cleanups[at]() } catch (error) { /* continue cleanup */ }
           }
-        }, 'voice-hotkey: dictation dependency probe')
+          cancelAutoSend(false)
+          composerSessions.clear()
+          activeComposerId = undefined
+          recordingHotkey = false
+          clearHint()
+          if (monitor === ownMonitor) monitor = undefined
+          if (appCtx === ctx) appCtx = undefined
+          try { document.title = document.title.replace(/\s*·voice:[a-z-]+/u, '') } catch (error) { /* ignore */ }
+          if (diagnosticOwner === owner) {
+            try { delete window.__voiceHotkey } catch (error) { window.__voiceHotkey = undefined }
+            diagnosticOwner = undefined
+          }
+          if (disposePreviousApply === cleanup) disposePreviousApply = undefined
+        }
+        disposePreviousApply = cleanup
 
-        // 键盘和鼠标共用同一段触发逻辑：以后再加输入源（数位板之类）也走这里。
-        const runHotkey = (event) => {
-          // 语音插件不在时不录音，但要拦下这一步并说一句话——静默失败最像「插件坏了」。
-          if (!hasVoiceDependency(ctx)) {
+        ctx.effect(() => {
+          const offMonitor = ownMonitor.subscribe(() => {
+            if (ownMonitor.state.ready === true && hintKind === 'dependency') clearHint()
+            if (ownMonitor.state.ready === false) cancelAutoSend(false)
+            mark()
+            publish()
+          })
+          const stopMonitor = ownMonitor.start()
+          addCleanup(offMonitor)
+          addCleanup(stopMonitor)
+
+          const runHotkey = (event) => {
+            if (!hasVoiceDependency(ctx)) {
+              // Keep the documented non-invasive behaviour: explain, but let the
+              // original key combination continue to the app/browser.
+              showHint(HINT_TEXT)
+              return false
+            }
             event.preventDefault()
             event.stopPropagation()
-            showHint(HINT_TEXT)
-            return
-          }
-          event.preventDefault()
-          event.stopPropagation()
-          // 开始录音才进入「等它转写完」的观察；按停止不走这条路。
-          const wasCapturing = capturing()
-          try {
-            const problem = toggle()
-            if (problem !== undefined) console.warn('[voice-hotkey]', problem)
-            else if (!wasCapturing) watchDictation()
-          } catch (error) {
-            console.warn('[voice-hotkey] 切换失败：', error)
-          }
-        }
-
-        const onKeyDown = (event) => {
-          if (recordingHotkey) return
-          // 按住不放时浏览器会连发 keydown，不去重就会把录音反复开关。
-          if (event.repeat) return
-          if (binding === null || binding.mouse !== undefined || !matches(event, binding)) return
-          runHotkey(event)
-        }
-
-        // 鼠标键只认 mousedown：click 只在左键松开时才有，且拦不住中键自动滚动。
-        const onMouseDown = (event) => {
-          if (recordingHotkey) return
-          if (binding === null || !matchesMouse(event, binding)) return
-          runHotkey(event)
-        }
-
-        // Directly on the plugin's own detail page: no second hop into the row.
-        // This slot passes only { view: 'page' }; the form comes from configForms below.
-        ctx.inject(['slots'], (slotsCtx) => {
-          const slots = slotsCtx.slots
-          if (!slots || typeof slots.inject !== 'function') return undefined
-          const register = (key, component, id) => {
+            const session = currentComposer()
+            const starting = Boolean(session && !voiceRow(session.root))
+            if (starting) cancelAutoSend(false)
             try {
-              // Keyed slots address one bundle by package name; list slots take
-              // an id of our own beside the shipped entries.
-              const options = id === undefined
-                ? { name: key, key: BUNDLE_CONFIG_KEY }
-                : { name: key, id }
-              return slots.inject(key, () => slots.register(options, component))
+              const problem = toggle(session)
+              if (problem !== undefined) {
+                showHint(problem, 'status')
+                return true
+              }
+              if (starting && autoSend) {
+                if (!autoSendSupported(session)) {
+                  showHint('当前版本无法确认会话草稿，已停用本次自动发送；热键仍可使用。', 'status')
+                  return true
+                }
+                watchDictation(session)
+              }
             } catch (error) {
-              return undefined
+              console.warn('[voice-hotkey] 切换失败：', error)
+              showHint('语音输入切换失败，请使用麦克风按钮重试。', 'status')
             }
+            // 本次按键已被我们消费（preventDefault 已执行），调用方可据此
+            // 决定要不要继续吞掉后续事件（右键的 contextmenu）。
+            return true
           }
-          const disposers = [
-            register('plugins.bundle.config', ConfigView),
-            // Same package key: the list renders this right after the user enables
-            // this bundle, which is when the missing dependency is worth saying.
-            register('plugins.bundle.activation', ActivationNotice),
-            register('plugins.detail.badge', DependencyBadge, 'voice-hotkey-dependency'),
-            // 输入框卡片正下方的 list 槽：只在按键提示时出现，平时不占高度。
-            // 工具行右侧常驻：插件在跑就有这个键位标签。
-            register('conversation.input.right', ShortcutBadge, 'voice-hotkey-badge'),
-            register('conversation.composer.dock', ComposerHint, 'voice-hotkey-hint'),
-          ]
-          return () => {
-            for (const dispose of disposers) {
-              if (typeof dispose === 'function') dispose()
-            }
-          }
-        })
 
-        ctx.effect(() => {
-          window.addEventListener('keydown', onKeyDown, true)
-          window.addEventListener('mousedown', onMouseDown, true)
-          // Esc 既是上游取消录音的键，也是这里取消「待发」的键：录音还没结束时按
-          // Esc，本次识别完成后就不再自动发。
+          const onKeyDown = (event) => {
+            noteComposerActivity(event.target)
+            if (recordingHotkey || event.repeat) return
+            if (binding === null || binding.mouse !== undefined || !matches(event, binding)) return
+            runHotkey(event)
+          }
+          // 右键作为热键触发后，浏览器/壳还会在同一串点击上派发 contextmenu；
+          // 只有真的消费了这次右键才吞掉它，缺依赖或没命中时照常弹菜单。
+          let suppressContextMenu = false
+          const onMouseDown = (event) => {
+            noteComposerActivity(event.target)
+            if (recordingHotkey) return
+            suppressContextMenu = false
+            if (binding === null || !matchesMouse(event, binding)) return
+            suppressContextMenu = runHotkey(event) === true && event.button === 2
+          }
+          const onContextMenu = (event) => {
+            if (recordingHotkey) {
+              // 录制中的右键会被输入框捕获为键位，菜单本身只会碍事。
+              event.preventDefault()
+              return
+            }
+            if (!suppressContextMenu) return
+            suppressContextMenu = false
+            event.preventDefault()
+          }
+          const onFocusIn = (event) => noteComposerActivity(event.target)
           const onEscape = (event) => {
-            if (event.key !== 'Escape') return
+            if (event.key !== 'Escape' || recordingHotkey) return
             if (autoSession === undefined && autoSendTimer === undefined) return
             cancelAutoSend(true)
           }
-          window.addEventListener('keydown', onEscape, true)
-          let currentMode = 'default'
-          const publish = (nextMode) => {
-            if (typeof nextMode === 'string') currentMode = nextMode
-            const state = monitor.state
-            window.__voiceHotkey = {
-              mode: currentMode,
-              hotkey: binding === null ? '未绑定' : displayHotkey(binding),
-              dependency: state.ready === true,
-              dependencyState: { ready: state.ready === true, settled: state.settled, changes: state.changes },
-              toggle,
-            }
+          // Stop-and-transcribe is the only voice-toolbar action that keeps an
+          // auto-send session alive. Cancel, retry and conflict insertion all
+          // require a fresh user decision and must never inherit this session.
+          const onVoiceActivityClick = (event) => {
+            if (!autoSession || !event.target || typeof event.target.closest !== 'function') return
+            const button = event.target.closest('button')
+            const row = button && typeof button.closest === 'function' ? button.closest('[data-voice-activity]') : undefined
+            if (!row || row !== voiceRow(autoSession.root)) return
+            const phase = row.getAttribute('data-voice-activity')
+            const label = (button.getAttribute('aria-label') || '').trim()
+            if (phase === 'recording' && STOP.test(label)) return
+            cancelAutoSend(true)
           }
-          publish('default')
-          mark('default')
-          // 诊断字段跟着监测状态走，语音插件开关后无需再按键刷新。
-          const offDependency = monitor.subscribe(() => publish())
+          window.addEventListener('keydown', onKeyDown, true)
+          window.addEventListener('keydown', onEscape, true)
+          window.addEventListener('mousedown', onMouseDown, true)
+          window.addEventListener('contextmenu', onContextMenu, true)
+          window.addEventListener('focusin', onFocusIn, true)
+          window.addEventListener('click', onVoiceActivityClick, true)
+          addCleanup(() => {
+            window.removeEventListener('keydown', onKeyDown, true)
+            window.removeEventListener('keydown', onEscape, true)
+            window.removeEventListener('mousedown', onMouseDown, true)
+            window.removeEventListener('contextmenu', onContextMenu, true)
+            window.removeEventListener('focusin', onFocusIn, true)
+            window.removeEventListener('click', onVoiceActivityClick, true)
+          })
 
-          // Live config binding: the host's volatile Config appears in the plugin's
-          // auto-generated form; edits re-sync here without a restart.
-          const disposeInject = ctx.inject(['configForms'], (configCtx) => {
+          const disposeSlots = ctx.inject(['slots'], (slotsCtx) => {
+            const slots = slotsCtx.slots
+            if (!slots || typeof slots.inject !== 'function') return undefined
+            const register = (key, component, id) => {
+              try {
+                const options = id === undefined
+                  ? { name: key, key: BUNDLE_CONFIG_KEY }
+                  : { name: key, id }
+                return slots.inject(key, () => slots.register(options, component))
+              } catch (error) {
+                return undefined
+              }
+            }
+            const disposers = [
+              register('plugins.bundle.config', ConfigView),
+              register('plugins.bundle.activation', ActivationNotice),
+              register('plugins.detail.badge', DependencyBadge, 'voice-hotkey-dependency'),
+              register('conversation.input.right', ShortcutBadge, 'voice-hotkey-badge'),
+              register('conversation.composer.dock', ComposerHint, 'voice-hotkey-hint'),
+            ]
+            return () => {
+              for (const dispose of disposers) disposeHandle(dispose)
+            }
+          })
+          addCleanup(() => disposeHandle(disposeSlots))
+
+          const disposeConfig = ctx.inject(['configForms'], (configCtx) => {
             const forms = configCtx.configForms
             if (!forms || typeof forms.get !== 'function' || typeof forms.describe !== 'function') return undefined
             const describe = forms.describe()
@@ -1643,94 +2102,149 @@ window.__ModuleLoader__.load({
 
             const resolveNamespace = () => {
               let view
-              try {
-                view = describe.getSnapshot().view
-              } catch (error) {
-                return undefined
-              }
+              try { view = describe.getSnapshot().view } catch (error) { return undefined }
               const namespaces = (view && view.namespaces) || []
               for (const id of ENTRY_IDS) {
-                for (const row of namespaces) {
-                  if (row.ns === id) return row.ns
-                }
+                for (const row of namespaces) if (row.ns === id) return row.ns
               }
-              for (const row of namespaces) {
-                if (row.value && typeof row.value === 'object' && 'hotkey' in row.value) return row.ns
-              }
-              return undefined
+              const candidates = namespaces.filter((row) => row.value && typeof row.value === 'object'
+                && 'hotkey' in row.value && 'defaultHotkey' in row.value
+                && 'autoSend' in row.value && 'autoSendDelay' in row.value)
+              return candidates.length === 1 ? candidates[0].ns : undefined
             }
-
+            const unbindActive = () => {
+              if (unbindForm) unbindForm()
+              unbindForm = undefined
+              activeForm = undefined
+              boundNs = undefined
+              setSharedForm(undefined)
+            }
             const pull = () => {
               if (!activeForm) return
               let snap
-              try {
-                snap = activeForm.getSnapshot()
-              } catch (error) {
-                return
-              }
-              // 自动发送的开关每次都跟着配置重读，改完保存立即生效。
-              autoSend = Boolean(snap && snap.value && snap.value.autoSend === true)
+              try { snap = activeForm.getSnapshot() } catch (error) { return }
+              const nextAutoSend = Boolean(snap && snap.value && snap.value.autoSend === true)
+              if (autoSend && !nextAutoSend) cancelAutoSend(false)
+              autoSend = nextAutoSend
               autoSendDelaySeconds = clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)
+              autoSendBusy = snap && snap.value && snap.value.autoSendBusy === 'enter' ? 'enter' : 'queue'
               const text = resolveRaw(snap && snap.value ? snap.value.hotkey : undefined)
               if (text === '') {
                 binding = null
                 setHotkeyLabel('未绑定')
                 publish('config')
                 mark('config')
+                refreshConflicts()
                 return
               }
-              const next = parseHotkey(text)
-              if (next === null) {
+              const parsed = parseHotkeyDetailed(text)
+              if (parsed.error !== undefined || parsed.binding === null) {
+                binding = null
+                setHotkeyLabel('配置无效')
                 console.warn('[voice-hotkey] 无法解析键位：', text)
+                publish('config')
+                mark('config')
+                refreshConflicts()
                 return
               }
-              binding = next
-              setHotkeyLabel(displayHotkey(next))
+              binding = parsed.binding
+              setHotkeyLabel(displayHotkey(binding))
               publish('config')
               mark('config')
+              refreshConflicts()
             }
-
             const sync = () => {
               const ns = resolveNamespace()
-              if (!ns || ns === boundNs) return
-              if (unbindForm) unbindForm()
+              if (ns === boundNs) return
+              unbindActive()
+              if (!ns) {
+                autoSend = false
+                autoSendBusy = 'queue'
+                autoSendDelaySeconds = 0
+                cancelAutoSend(false)
+                binding = null
+                setHotkeyLabel('未绑定')
+                publish('config')
+                mark('config')
+                return
+              }
+              const nextForm = forms.get(ns)
+              if (!nextForm) return
               boundNs = ns
-              activeForm = forms.get(ns)
+              activeForm = nextForm
               setSharedForm(activeForm)
               pull()
-              unbindForm = activeForm.subscribe(pull)
+              if (typeof activeForm.subscribe === 'function') unbindForm = activeForm.subscribe(pull)
             }
 
             let unbindDescribe
-            try {
-              unbindDescribe = describe.subscribe(sync)
-            } catch (error) {
-              unbindDescribe = undefined
-            }
+            try { unbindDescribe = describe.subscribe(sync) } catch (error) { unbindDescribe = undefined }
             if (typeof describe.ensure === 'function') {
-              try {
-                describe.ensure().catch(() => {})
-              } catch (error) {
-                /* ignore */
-              }
+              try { describe.ensure().catch(() => {}) } catch (error) { /* ignore */ }
             }
             sync()
             return () => {
-              if (unbindForm) unbindForm()
+              unbindActive()
               if (unbindDescribe) unbindDescribe()
-              setSharedForm(undefined)
             }
           })
+          addCleanup(() => disposeHandle(disposeConfig))
 
-          return () => {
-            window.removeEventListener('keydown', onKeyDown, true)
-            window.removeEventListener('mousedown', onMouseDown, true)
-            window.removeEventListener('keydown', onEscape, true)
-            stopWatching()
-            cancelAutoSend(false)
-            offDependency()
-            if (disposeInject !== undefined) disposeInject()
-          }
+          // 冲突检测：键位和官方快捷键目录撞车时提前说一声。只读官方服务，
+          // 不注册、不拦截；服务不在（旧壳、未随装的页面）就整段沉默。
+          // 鼠标键和小键盘官方目录管不到，映射不出物理键的也跳过，不编造结论。
+          const disposeShortcuts = ctx.inject(['shortcuts'], (scope) => {
+            const shortcuts = scope.shortcuts
+            if (!shortcuts || typeof shortcuts.describeBinding !== 'function') return undefined
+            const unsubs = []
+            const recompute = () => {
+              if (binding === null) { setConflictText(''); return }
+              const official = toOfficialBinding(binding)
+              if (official === null) { setConflictText(''); return }
+              let described
+              try {
+                described = shortcuts.describeBinding(official)
+              } catch (error) {
+                setConflictText('')
+                return
+              }
+              const issue = described && described.issue
+              const conflicts = described && Array.isArray(described.conflicts) ? described.conflicts : []
+              if (conflicts.length === 0) {
+                setConflictText(issue
+                  ? '当前环境为这个组合保留了专门用途，快捷键可能无法生效。'
+                  : '')
+                return
+              }
+              let labels = conflicts
+              try {
+                const rows = shortcuts.catalog && typeof shortcuts.catalog.getSnapshot === 'function'
+                  ? shortcuts.catalog.getSnapshot()
+                  : []
+                if (Array.isArray(rows)) {
+                  labels = conflicts.map((id) => {
+                    const row = rows.find((item) => item && item.id === id)
+                    return (row && row.label) || id
+                  })
+                }
+              } catch (error) { /* labels 退回 id */ }
+              const shown = labels.slice(0, 3).join('、') + (labels.length > 3 ? ' 等' : '')
+              setConflictText('这个组合已被「' + shown + '」占用，两边会同时响应；建议换一个键。')
+            }
+            refreshConflicts = recompute
+            try { unsubs.push(shortcuts.catalog.subscribe(recompute)) } catch (error) { /* 目录不可订阅就算了 */ }
+            recompute()
+            return () => {
+              refreshConflicts = () => {}
+              for (const off of unsubs) { try { off() } catch (error) { /* already gone */ } }
+              setConflictText('')
+            }
+          })
+          addCleanup(() => disposeHandle(disposeShortcuts))
+
+          publish('default')
+          mark('default')
+          return cleanup
         }, 'voice-hotkey: configurable dictation toggle')
       },
     }

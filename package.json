@@ -1,6 +1,6 @@
 {
   "name": "@shuning0128/dsh-voice-hotkey",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "给 DeepSeek Harness 的语音输入加一个可配置的键盘开关：按一次开始录音，再按一次停止并识别，可选择性识别完自动发送。",
   "repository": {
     "type": "git",

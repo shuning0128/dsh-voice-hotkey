@@ -1,3 +1,5 @@
 node_modules/
-docs/internal/
 *.tmp
+
+# internal working notes, not for publication
+docs/internal/
