@@ -76,12 +76,26 @@ function makeReact() {
 
 function makeDom() {
   const keydown = []
+  const keyup = []
   const mousedown = []
+  const mouseup = []
   const click = []
   const focusin = []
   const contextmenu = []
-  const listeners = { keydown, mousedown, click, focusin, contextmenu }
-  const doc = { title: 'DSH', addEventListener: () => {}, removeEventListener: () => {}, querySelectorAll: () => [], querySelector: () => null }
+  const blur = []
+  const documentListeners = []
+  const listeners = { keydown, keyup, mousedown, mouseup, click, focusin, contextmenu, blur }
+  const doc = {
+    title: 'DSH',
+    addEventListener: (type, fn) => { if (type === 'visibilitychange') documentListeners.push(fn) },
+    removeEventListener: (type, fn) => {
+      if (type !== 'visibilitychange') return
+      const at = documentListeners.indexOf(fn)
+      if (at >= 0) documentListeners.splice(at, 1)
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  }
   const clipboard = []
   const win = {
     addEventListener: (type, fn) => { if (listeners[type]) listeners[type].push(fn) },
@@ -93,7 +107,7 @@ function makeDom() {
     },
     navigator: { clipboard: { writeText: async (text) => { clipboard.push(text) } } },
   }
-  return { doc, win, keydown, mousedown, click, focusin, contextmenu, clipboard }
+  return { doc, win, keydown, keyup, mousedown, mouseup, click, focusin, contextmenu, blur, documentListeners, clipboard }
 }
 
 function load({ React, doc, win }) {
@@ -109,9 +123,19 @@ function load({ React, doc, win }) {
   return plugin
 }
 
-function makeForms(hotkey = 'ctrl+F8') {
+function makeForms(hotkey = 'ctrl+F8', overrides = {}) {
+  const value = {
+    hotkey,
+    defaultHotkey: '',
+    autoSend: false,
+    autoSendDelay: 0,
+    autoSendBusy: 'queue',
+    triggerMode: 'toggle',
+    holdMinMs: 200,
+    ...overrides,
+  }
   const form = {
-    getSnapshot: () => ({ value: { hotkey }, revision: 1 }),
+    getSnapshot: () => ({ value, revision: 1 }),
     mutate: async () => true,
     subscribe: () => () => {},
   }
@@ -120,7 +144,7 @@ function makeForms(hotkey = 'ctrl+F8') {
     describe: () => ({
       subscribe: () => () => {},
       ensure: async () => {},
-      getSnapshot: () => ({ view: { namespaces: [{ ns: 'include:voice-hotkey', value: { hotkey } }] } }),
+      getSnapshot: () => ({ view: { namespaces: [{ ns: 'include:voice-hotkey', value }] } }),
     }),
   }
 }
@@ -190,6 +214,21 @@ function pressMouse(mousedown, event) {
   return prevented
 }
 
+function releaseMouse(mouseup, event) {
+  let prevented = false
+  for (const fn of mouseup) fn({ preventDefault: () => { prevented = true }, stopPropagation: () => {}, ...event })
+  return prevented
+}
+
+function fireBlur(blur) {
+  for (const fn of blur) fn()
+}
+
+function fireVisibility(documentListeners, state) {
+  globalThis.document.visibilityState = state
+  for (const fn of documentListeners) fn()
+}
+
 function pressContext(contextmenu) {
   let prevented = false
   for (const fn of contextmenu) fn({ preventDefault: () => { prevented = true }, stopPropagation: () => {} })
@@ -207,6 +246,18 @@ function pressKey(keydown, event) {
     else if (/^F([1-9]|1[0-2])$/iu.test(full.key)) full.code = full.key.toUpperCase()
   }
   for (const fn of keydown) fn({ preventDefault: () => { prevented = true }, stopPropagation: stop, ...full })
+  return prevented
+}
+
+function releaseKey(keyup, event) {
+  let prevented = false
+  const full = { ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, code: '', ...event }
+  if (full.code === '' && typeof full.key === 'string') {
+    if (/^[0-9]$/u.test(full.key)) full.code = 'Digit' + full.key
+    else if (/^[a-z]$/iu.test(full.key)) full.code = 'Key' + full.key.toUpperCase()
+    else if (/^F([1-9]|1[0-2])$/iu.test(full.key)) full.code = full.key.toUpperCase()
+  }
+  for (const fn of keyup) fn({ preventDefault: () => { prevented = true }, stopPropagation: () => {}, ...full })
   return prevented
 }
 
@@ -645,6 +696,11 @@ for (const scenario of [
 for (const scenario of [
   { hotkey: 'ctrl+num1', press: { key: '1', code: 'Numpad1', ctrlKey: true }, expect: true, name: 'ctrl+numpad1 works', label: 'Ctrl+Num1' },
   { hotkey: 'ctrl+num1', press: { key: '1', code: 'Digit1', ctrlKey: true }, expect: false, name: 'main-row 1 does not fire a numpad binding' },
+  { hotkey: 'ctrl+numenter', press: { key: 'Enter', code: 'NumpadEnter', ctrlKey: true }, expect: true, name: 'ctrl+numpad Enter works', label: 'Ctrl+NumEnter' },
+  { hotkey: 'ctrl+numenter', press: { key: 'Enter', code: 'Enter', ctrlKey: true }, expect: false, name: 'main-row Enter does not fire numpad Enter' },
+  { hotkey: 'ctrl+Enter', press: { key: 'Enter', code: 'NumpadEnter', ctrlKey: true }, expect: false, name: 'numpad Enter does not fire main-row Enter' },
+  { hotkey: 'ctrl+numequal', press: { key: '=', code: 'NumpadEqual', ctrlKey: true }, expect: true, name: 'ctrl+numpad equals works', label: 'Ctrl+Num=' },
+  { hotkey: 'ctrl+numequal', press: { key: '=', code: 'Equal', ctrlKey: true }, expect: false, name: 'main-row equals does not fire numpad equals' },
   { hotkey: 'ctrl+1', press: { key: '1', code: 'Numpad1', ctrlKey: true }, expect: false, name: 'numpad 1 does not fire a main-row binding' },
   { hotkey: 'ctrl+num+', press: { key: '+', code: 'NumpadAdd', ctrlKey: true }, expect: true, name: 'ctrl+num+ works', label: 'Ctrl+Num+' },
 ]) {
@@ -688,14 +744,16 @@ for (const scenario of [
   }
 }
 
-// On the web build the browser keeps a few combos; the desktop shell does not.
+// On the web build the plugin no longer keeps its own browser-reserved list:
+// parsing accepts the combo and the official catalog decides whether saving is
+// allowed. These checks pin the parsing/handling half of that split.
 globalThis.location = { protocol: 'https:' }
 for (const scenario of [
-  { hotkey: 'ctrl+w', expect: null, name: 'web rejects ctrl+w' },
-  { hotkey: 'ctrl+t', expect: null, name: 'web rejects ctrl+t' },
-  { hotkey: 'ctrl+Tab', expect: null, name: 'web rejects ctrl+tab' },
-  { hotkey: 'ctrl+F5', expect: null, name: 'web rejects ctrl+F5' },
-  { hotkey: 'alt+F4', expect: null, name: 'web rejects alt+F4' },
+  { hotkey: 'ctrl+w', press: { key: 'w', ctrlKey: true }, name: 'web accepts ctrl+w for official review' },
+  { hotkey: 'ctrl+t', press: { key: 't', ctrlKey: true }, name: 'web accepts ctrl+t for official review' },
+  { hotkey: 'ctrl+Tab', press: { key: 'Tab', code: 'Tab', ctrlKey: true }, name: 'web accepts ctrl+tab for official review' },
+  { hotkey: 'ctrl+F5', press: { key: 'F5', code: 'F5', ctrlKey: true }, name: 'web accepts ctrl+F5 for official review' },
+  { hotkey: 'alt+F4', press: { key: 'F4', code: 'F4', altKey: true }, name: 'web accepts alt+F4 for official review' },
   { hotkey: 'mouse3', press: { button: 2 }, expect: null, name: 'web rejects bare right button' },
   { hotkey: 'ctrl+mouse3', press: { button: 2, ctrlKey: true }, mouse: true, expect: true, name: 'web keeps ctrl+mouse3', label: 'Ctrl+Mouse3' },
   { hotkey: 'ctrl+shift+d', press: { key: 'D', ctrlKey: true, shiftKey: true }, expect: true, name: 'web keeps ordinary combos' },
@@ -708,7 +766,7 @@ for (const scenario of [
   plugin.apply(makeCtx(state).ctx)
   const prevented = scenario.mouse
     ? pressMouse(mousedown, scenario.press)
-    : pressKey(keydown, scenario.press || { key: 'w', ctrlKey: true })
+    : pressKey(keydown, scenario.press)
   if (scenario.expect === null) {
     check(scenario.name, win.__voiceHotkey.hotkey === '配置无效' && prevented === false, win.__voiceHotkey.hotkey)
   } else {
@@ -819,6 +877,39 @@ delete globalThis.location
   }
 }
 
+// 首次引导里的保存同样按官方目录校验，冲突时不写配置。
+{
+  const forms = makeForms('')
+  const saved = []
+  const underlying = forms.get()
+  underlying.mutate = async (ops) => { saved.push(ops[0].value); return true }
+  const shortcuts = {
+    catalog: { getSnapshot: () => [{ id: 'settings.open', label: '打开设置', binding: { code: 'F8', modifiers: ['control'] } }], subscribe: () => () => {} },
+    describeBinding: (binding) => ({ binding, keys: [binding.code], issue: null, conflicts: ['settings.open'] }),
+  }
+  const { doc, win, keydown } = makeDom()
+  const { React, render } = makeReact()
+  const plugin = load({ React, doc, win })
+  const { ctx, slots } = makeCtx({ available: true, configForms: forms, shortcuts })
+  plugin.apply(ctx)
+  await wait(3300)
+  const Component = slots.find((s) => s.key === 'plugins.bundle.activation').registration.component
+  const show = () => render(Component, { packageName: OURS, onDismiss: () => {}, onOpenDetails: () => {} })
+  let tree = show()
+  const input = findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
+  input.props.onFocus()
+  await flush()
+  pressKey(keydown, { key: 'F8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
+  await flush()
+  tree = show()
+  const saveBtn = findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
+  await saveBtn.props.onClick()
+  await flush()
+  tree = show()
+  check('first-run save is blocked by an official conflict', saved.length === 0 && textOf(tree).includes('无法保存'),
+    JSON.stringify(saved) + ' ' + textOf(tree).slice(-160))
+}
+
 // 稍后可以退出，不做任何修改。
 {
   const forms = makeForms('')
@@ -924,19 +1015,24 @@ delete globalThis.location
 
 
 // ---- Case 12: 识别完成后自动发送 ------------------------------------------------
-async function runAutoSendCase({ autoSend, delay, cancel, seesTranscribing, outcome = 'success', editDuringDelay = false, disableDuringDelay = false, restartDuringDelay = false, switchSession = false, disconnectTarget = false, insertDuringTranscribing = false, busy = 'queue' }) {
+async function runAutoSendCase({ autoSend, delay, cancel, seesTranscribing, outcome = 'success', editDuringDelay = false, disableDuringDelay = false, restartDuringDelay = false, switchSession = false, disconnectTarget = false, insertDuringTranscribing = false, busy = 'queue', shellBusyEnter = 'queue' }) {
   let phase = null
   const input = { draft: 'existing draft', draftRev: 1, phase: 'plain', attachmentIds: [] }
   const { doc, win, keydown, click, focusin } = makeDom()
   const hotkeyState = { hotkey: 'ctrl+F8', defaultHotkey: '', autoSend, autoSendDelay: delay, autoSendBusy: busy }
+  const shellState = shellBusyEnter === null ? {} : { busyEnter: shellBusyEnter }
   let pull
   const form = {
     getSnapshot: () => ({ value: { ...hotkeyState }, revision: 1 }),
     mutate: async (ops) => { for (const op of ops) hotkeyState[op.path[0]] = op.value; return true },
     subscribe: (fn) => { pull = fn; return () => {} },
   }
+  const shellForm = {
+    getSnapshot: () => ({ value: { ...shellState }, revision: 1 }),
+    subscribe: () => () => {},
+  }
   const forms = {
-    get: () => form,
+    get: (ns) => ns === 'ui-conversation' ? shellForm : form,
     describe: () => ({
       subscribe: () => () => {},
       ensure: async () => {},
@@ -1057,7 +1153,7 @@ check('display uses friendly names', (() => {
   return win.__voiceHotkey.hotkey === 'Ctrl+↑'
 })(), 'label check')
 
-// ---- Case 13: 自动发送的延时是自由填写的数字，上限 600 ----------------------
+// ---- Case 13: 自动发送的延时是自由填写的数字，上限 60 -----------------------
 {
   const state = { hotkey: 'mouse4', defaultHotkey: 'mouse4', autoSend: true, autoSendDelay: 42 }
   const forms = {
@@ -1085,21 +1181,31 @@ check('display uses friendly names', (() => {
   check('the delay is a free number input, not a fixed list', delayInput !== undefined)
   if (delayInput) {
     check('the delay input shows the saved seconds', delayInput.props.value === '42', String(delayInput.props.value))
-    check('the delay input caps at 600', delayInput.props.max === 600 && delayInput.props.min === 0, JSON.stringify({ min: delayInput.props.min, max: delayInput.props.max }))
-    delayInput.props.onChange({ target: { value: '700' } })
+    check('the delay input caps at 60', delayInput.props.max === 60 && delayInput.props.min === 0, JSON.stringify({ min: delayInput.props.min, max: delayInput.props.max }))
+    delayInput.props.onChange({ target: { value: '70' } })
     // 输入框攒 400ms 再落盘，等它一次
     await new Promise((resolve) => setTimeout(resolve, 500))
     await flush()
-    check('typing 700 stores 600', state.autoSendDelay === 600, String(state.autoSendDelay))
+    check('typing 70 stores 60', state.autoSendDelay === 60, String(state.autoSendDelay))
     delayInput.props.onChange({ target: { value: '' } })
     await flush()
-    check('clearing the field keeps the last valid seconds', state.autoSendDelay === 600, String(state.autoSendDelay))
+    check('clearing the field keeps the last valid seconds', state.autoSendDelay === 60, String(state.autoSendDelay))
     delayInput.props.onChange({ target: { value: '15' } })
     await new Promise((resolve) => setTimeout(resolve, 500))
     await flush()
     check('typing 15 stores 15', state.autoSendDelay === 15, String(state.autoSendDelay))
   }
-  check('the help text mentions the 600 second cap', textOf(tree).includes('600'), textOf(tree).slice(-180))
+  const delayHelp = findNode(tree, (node) => node.props && node.props['aria-label'] === '发送延时说明')
+  check('send delay has its own help button', delayHelp !== undefined)
+  if (delayHelp) {
+    delayHelp.props.onClick({ preventDefault() {}, stopPropagation() {} })
+    await flush()
+    const delayOuter = render(Component, {})
+    const delayTree = delayOuter && typeof delayOuter.type === 'function'
+      ? render(delayOuter.type, delayOuter.props) : delayOuter
+    check('the delay help mentions the 60 second cap',
+      textOf(delayTree).includes('0–60 秒') && textOf(delayTree).includes('Esc'), textOf(delayTree).slice(-220))
+  }
 }
 
 // ---- Case 14: 倒计时提示只出文字 / 按住键连发不重复开关录音 --------------------
@@ -1271,11 +1377,11 @@ check('display uses friendly names', (() => {
   check('an insertion during transcribing is not swallowed by later polls', early.submitted.length === 1, JSON.stringify(early.submitted))
 }
 
-// ---- Case 20: 官方快捷键目录冲突检测（只提示，不拦截） -------------------------
+// ---- Case 20: 官方快捷键目录校验（保存时拦截，已保存键只提示） -----------------
 {
   // 一个最小的官方 shortcuts 服务桩：catalog 行形状照抄 dsh-client-shortcuts，
   // describeBinding 的冲突判定与 overlappingBindings 的单键分支同构。
-  const makeShortcuts = (initialRows) => {
+  const makeShortcuts = (initialRows, issue = null) => {
     let rows = initialRows
     const listeners = new Set()
     return {
@@ -1291,7 +1397,7 @@ check('display uses friendly names', (() => {
             && row.binding.modifiers.join('+') === binding.modifiers.join('+')
             && row.binding.code === binding.code)
           .map((row) => row.id)
-        return { binding, keys: [binding.code], issue: null, conflicts }
+        return { binding, keys: [binding.code], issue, conflicts }
       },
       replaceRows(next) { rows = next; for (const fn of listeners) fn() },
     }
@@ -1321,6 +1427,13 @@ check('display uses friendly names', (() => {
     const tree = page()
     check('config page shows the conflict and the rival label',
       textOf(tree).includes('打开设置') && textOf(tree).includes('占用'), textOf(tree).slice(0, 220))
+    const conflictInput = findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
+    const conflictSave = findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
+    check('a saved official conflict marks the field invalid and disables save',
+      conflictInput && conflictInput.props['aria-invalid'] === true
+        && String(conflictInput.props.style && conflictInput.props.style.borderColor).includes('state-error')
+        && conflictSave && conflictSave.props.disabled === true,
+      JSON.stringify({ invalid: conflictInput && conflictInput.props['aria-invalid'], disabled: conflictSave && conflictSave.props.disabled }))
     const badgeEntry = slots.find((s) => s.key === 'conversation.input.right')
     const badge = render(badgeEntry.registration.component, {})
     check('composer badge title carries the same conflict note',
@@ -1333,6 +1446,70 @@ check('display uses friendly names', (() => {
     const badge2 = render(badgeEntry.registration.component, {})
     check('badge title clears with the catalog', !((badge2.props && badge2.props.title) || '').includes('冲突'),
       String(badge2.props && badge2.props.title))
+  }
+
+  // 保存被官方 issue / conflicts 拦住；服务缺失时才放行并明确说“没查成”。
+  {
+    const makeTrackingForms = (initialHotkey, service) => {
+      const state = { hotkey: initialHotkey }
+      const form = {
+        getSnapshot: () => ({ value: { hotkey: state.hotkey }, revision: 1 }),
+        mutate: async (ops) => {
+          for (const op of ops) if (op.path[0] === 'hotkey') state.hotkey = op.value
+          return true
+        },
+        subscribe: () => () => {},
+      }
+      return {
+        state,
+        service,
+        get: () => form,
+        describe: () => ({
+          subscribe: () => () => {},
+          ensure: async () => {},
+          getSnapshot: () => ({ view: { namespaces: [{ ns: 'include:voice-hotkey', value: { hotkey: state.hotkey } }] } }),
+        }),
+      }
+    }
+    const renderSave = async (forms, shortcuts) => {
+      const { doc, win } = makeDom()
+      const { React, render } = makeReact()
+      const plugin = load({ React, doc, win })
+      const ctxState = { available: true, configForms: forms }
+      if (shortcuts) ctxState.shortcuts = shortcuts
+      const { ctx, slots } = makeCtx(ctxState)
+      plugin.apply(ctx)
+      await flush()
+      const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+      const outer = render(Component, {})
+      let tree = outer && typeof outer.type === 'function' ? render(outer.type, outer.props) : outer
+      const save = findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
+      await save.props.onClick()
+      await flush()
+      const latestOuter = render(Component, {})
+      tree = latestOuter && typeof latestOuter.type === 'function' ? render(latestOuter.type, latestOuter.props) : latestOuter
+      return tree
+    }
+
+    {
+      const forms = makeTrackingForms('ctrl+F8')
+      const tree = await renderSave(forms, makeShortcuts(catalog))
+      check('official conflict blocks saving', forms.state.hotkey === 'ctrl+F8' && textOf(tree).includes('无法保存'),
+        JSON.stringify(forms.state) + ' ' + textOf(tree).slice(-160))
+    }
+    {
+      const forms = makeTrackingForms('ctrl+w')
+      const tree = await renderSave(forms, makeShortcuts([], 'reserved'))
+      check('official issue blocks saving', forms.state.hotkey === 'ctrl+w' && textOf(tree).includes('无法保存'),
+        JSON.stringify(forms.state) + ' ' + textOf(tree).slice(-160))
+    }
+    {
+      const forms = makeTrackingForms('ctrl+F8')
+      const tree = await renderSave(forms, undefined)
+      check('missing official service allows saving with a warning',
+        forms.state.hotkey === 'ctrl+F8' && textOf(tree).includes('当前无法检查官方快捷键目录'),
+        JSON.stringify(forms.state) + ' ' + textOf(tree).slice(-160))
+    }
   }
 
   // 鼠标键不送官方校验（官方目录只管键盘）。
@@ -1404,7 +1581,8 @@ check('display uses friendly names', (() => {
   const findButton = (tree, label) => findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === label)
   const input = (tree) => findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
   let tree = page()
-  check('mouse rule line names the side-button exception', textOf(tree).includes('mouse4、mouse5') && textOf(tree).includes('可单按'), textOf(tree).slice(0, 120))
+  check('mouse rule line is gone; key help is a section link',
+    !textOf(tree).includes('鼠标键规则') && findButton(tree, '说明') !== undefined, textOf(tree).slice(0, 160))
   check('the capture field starts read-only', input(tree).props.readOnly === true)
 
   // 切到手动输入：可以直接写键位，写错当场说，保存写进配置。
@@ -1496,7 +1674,7 @@ check('display uses friendly names', (() => {
 {
   // UI：下拉框在延时同一行，两个选项，切换写配置；长帮助段已删，行为说明随选项变化。
   {
-    const state = { hotkey: 'ctrl+F8', defaultHotkey: '', autoSend: true, autoSendDelay: 3, autoSendBusy: 'queue' }
+    const state = { hotkey: 'ctrl+F8', defaultHotkey: '', autoSend: true, autoSendDelay: 3, autoSendBusy: 'queue', triggerMode: 'toggle', holdMinMs: 200 }
     const forms = {
       get: () => ({
         getSnapshot: () => ({ value: { ...state }, revision: 1 }),
@@ -1517,7 +1695,88 @@ check('display uses friendly names', (() => {
       return outer && typeof outer.type === 'function' ? made.render(outer.type, outer.props) : outer
     }
     const tree = page()
-    const busySelect = findNode(tree, (node) => node.props && node.props['aria-label'] === '自动发送方式')
+    const nodes = []
+    const parentOf = new Map()
+    const walk = (node, parent) => {
+      if (!node || typeof node !== 'object') return
+      nodes.push(node)
+      parentOf.set(node, parent)
+      for (const child of node.children || []) walk(child, node)
+    }
+    walk(tree, null)
+    const clearIndex = nodes.findIndex((node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '清空')
+    const statusIndex = nodes.findIndex((node) => node.type === 'span' && textOf(node).includes('当前生效'))
+    check('effective/default keys sit in the button row after clear',
+      clearIndex >= 0 && statusIndex > clearIndex && parentOf.get(nodes[clearIndex]) === parentOf.get(nodes[statusIndex])
+        && textOf(nodes[statusIndex]).includes('默认键位')
+        && textOf(nodes[statusIndex]).indexOf('默认键位') < textOf(nodes[statusIndex]).indexOf('当前生效')
+        && nodes[statusIndex].props.style.marginLeft === 'auto', JSON.stringify({ clearIndex, statusIndex }))
+    const activeCode = nodes.find((node) => node.type === 'code' && textOf(node) === 'Ctrl+F8')
+    check('the effective key is green', activeCode !== undefined && String(activeCode.props.style && activeCode.props.style.color).includes('label-success'),
+      activeCode && JSON.stringify(activeCode.props.style))
+    const keyHelp = findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '说明')
+    check('key section offers a help link', keyHelp !== undefined)
+    if (keyHelp) {
+      keyHelp.props.onClick()
+      await flush()
+      const helpTree = page()
+      check('key help dialog explains mouse restrictions',
+        textOf(helpTree).includes('键位设置说明') && textOf(helpTree).includes('Mouse4/Mouse5')
+          && textOf(helpTree).includes('官方快捷键目录'), textOf(helpTree).slice(-320))
+      const closeHelp = findNode(helpTree, (node) => node.props && typeof node.props.onClick === 'function' && node.props['aria-label'] === '关闭')
+      await closeHelp.props.onClick()
+      await flush()
+      check('help dialog closes', findNode(page(), (node) => node.props && node.props['aria-modal'] === 'true') === undefined)
+    }
+    const inputHelp = findNode(tree, (node) => node.props && node.props['aria-label'] === '键位录入说明')
+    check('key field has a separate input-help button', inputHelp !== undefined)
+    if (inputHelp) {
+      inputHelp.props.onClick()
+      await flush()
+      const inputHelpTree = page()
+      check('input help explains recording instead of repeating key rules',
+        textOf(inputHelpTree).includes('键位录入说明') && textOf(inputHelpTree).includes('手动输入')
+          && !textOf(inputHelpTree).includes('官方快捷键目录'), textOf(inputHelpTree).slice(-280))
+      const closeInputHelp = findNode(inputHelpTree, (node) => node.props && typeof node.props.onClick === 'function' && node.props['aria-label'] === '关闭')
+      await closeInputHelp.props.onClick()
+      await flush()
+    }
+    const triggerSelect = findNode(tree, (node) => node.props && node.props['aria-label'] === '触发方式')
+    check('trigger select offers toggle then hold',
+      triggerSelect !== undefined && (triggerSelect.children || []).map((option) => option.children && option.children[0]).join('|') === '按一次切换|按住说话',
+      triggerSelect && JSON.stringify((triggerSelect.children || []).map((option) => option.children && option.children[0])))
+    check('hold settings are hidden in toggle mode', !textOf(tree).includes('最短按住时长'))
+    if (triggerSelect) {
+      await triggerSelect.props.onChange({ target: { value: 'hold' } })
+      await flush()
+      check('choosing hold saves triggerMode=hold and keeps auto-send on',
+        state.triggerMode === 'hold' && state.autoSend === true, JSON.stringify(state))
+      const holdTree = page()
+      check('hold mode reveals the minimum hold time', textOf(holdTree).includes('最短按住时长'), textOf(holdTree).slice(-220))
+      const holdSelect = findNode(holdTree, (node) => node.props && node.props['aria-label'] === '最短按住时长毫秒')
+      check('minimum hold time is a fixed option list',
+        holdSelect !== undefined && holdSelect.props.value === '200'
+          && (holdSelect.children || []).map((option) => option.props && option.props.value).join(',') === '200,300,400,500,600,800,1000',
+        holdSelect && JSON.stringify((holdSelect.children || []).map((option) => option.props && option.props.value)))
+      check('trigger mode is not gated by the auto-send checkbox',
+        state.autoSend === true && findNode(holdTree, (node) => node.props && node.props['aria-label'] === '触发方式说明') !== undefined)
+      const triggerHelp = findNode(holdTree, (node) => node.props && node.props['aria-label'] === '触发方式说明')
+      if (triggerHelp) {
+        triggerHelp.props.onClick({ preventDefault() {}, stopPropagation() {} })
+        await flush()
+        check('trigger help explains hold mode', textOf(page()).includes('按住触发键录音，松开结束并识别'), textOf(page()).slice(-220))
+      }
+      const holdHelp = findNode(page(), (node) => node.props && node.props['aria-label'] === '最短按住时长说明')
+      check('minimum hold time has its own help button', holdHelp !== undefined)
+      if (holdHelp) {
+        holdHelp.props.onClick({ preventDefault() {}, stopPropagation() {} })
+        await flush()
+        check('hold-min help only states the cancellation restriction',
+          textOf(page()).includes('短于该时长的按压会取消本次录音，不插入、不发送'), textOf(page()).slice(-220))
+      }
+    }
+    const treeAfterTrigger = page()
+    const busySelect = findNode(treeAfterTrigger, (node) => node.props && node.props['aria-label'] === '自动发送方式')
     check('busy-behaviour select sits next to the delay input', busySelect !== undefined && busySelect.props.value === 'queue')
     if (busySelect) {
       const options = (busySelect.children || []).map((option) => option.children && option.children[0])
@@ -1527,24 +1786,101 @@ check('display uses friendly names', (() => {
       check('choosing steer saves autoSendBusy=enter', state.autoSendBusy === 'enter', JSON.stringify(state))
       const tree2 = page()
       const select2 = findNode(tree2, (node) => node.props && node.props['aria-label'] === '自动发送方式')
-      check('steer note asks for the DSH busy setting', textOf(tree2).includes('繁忙时的发送行为」设为「插话发送'), textOf(tree2).slice(-260))
+      const busyHelp = findNode(tree2, (node) => node.props && node.props['aria-label'] === '繁忙时发送说明')
+      check('busy send has its own help button', busyHelp !== undefined)
+      if (busyHelp) {
+        busyHelp.props.onClick({ preventDefault() {}, stopPropagation() {} })
+        await flush()
+        check('steer help explains the automatic busy-setting probe',
+          textOf(page()).includes('读取 DSH 的「繁忙时的发送行为」'), textOf(page()).slice(-260))
+      }
       await select2.props.onChange({ target: { value: 'queue' } })
       await flush()
       check('choosing queue saves autoSendBusy=queue', state.autoSendBusy === 'queue')
       const tree3 = page()
-      check('queue note mentions the queue', textOf(tree3).includes('排队发送在繁忙时进入消息队列'), textOf(tree3).slice(-200))
+      check('queue help mentions the queue and the insert restriction',
+        textOf(tree3).includes('消息队列') && textOf(tree3).includes('确认插入草稿'), textOf(tree3).slice(-260))
     }
     check('the long key-format help paragraph is gone', !textOf(tree).includes('写法为修饰键加一个按键'))
   }
-  // 行为：插队=合成回车（不再调用 submit）；排队=官方提交接口（不合成回车）。
+  // 行为：插队=按壳设置合成 Enter 或 Ctrl/⌘+Enter（不调用 submit）；
+  // 读取不到壳设置时不猜；排队=官方提交接口（不合成按键）。
   {
-    const entered = await runAutoSendCase({ autoSend: true, delay: 0, cancel: false, seesTranscribing: true, busy: 'enter' })
-    check('steer mode presses Enter instead of submitting', entered.enterEvents.length >= 1 && entered.submitted.length === 0, JSON.stringify({ enter: entered.enterEvents.length, submitted: entered.submitted.length }))
-    const event = entered.enterEvents[0]
-    check('the synthetic Enter looks like a real keydown', event.key === 'Enter' && event.cancelable === true, JSON.stringify(event && { key: event.key, cancelable: event.cancelable }))
+    const steered = await runAutoSendCase({ autoSend: true, delay: 0, cancel: false, seesTranscribing: true, busy: 'enter', shellBusyEnter: 'steer' })
+    check('steer mode presses plain Enter when the shell already steers', steered.enterEvents.length === 1 && steered.submitted.length === 0, JSON.stringify({ enter: steered.enterEvents.length, submitted: steered.submitted.length }))
+    const plain = steered.enterEvents[0]
+    check('plain Enter carries no modifier', plain && plain.key === 'Enter' && plain.cancelable === true && !plain.ctrlKey && !plain.metaKey, JSON.stringify(plain && { key: plain.key, ctrlKey: plain.ctrlKey, metaKey: plain.metaKey }))
+
+    const reversed = await runAutoSendCase({ autoSend: true, delay: 0, cancel: false, seesTranscribing: true, busy: 'enter', shellBusyEnter: 'queue' })
+    check('steer mode presses Ctrl/⌘+Enter when the shell would queue', reversed.enterEvents.length === 1 && reversed.submitted.length === 0, JSON.stringify({ enter: reversed.enterEvents.length, submitted: reversed.submitted.length }))
+    const accelerated = reversed.enterEvents[0]
+    check('accelerated Enter sets exactly one platform modifier', accelerated && accelerated.key === 'Enter'
+      && Boolean(accelerated.ctrlKey) !== Boolean(accelerated.metaKey), JSON.stringify(accelerated && { ctrlKey: accelerated.ctrlKey, metaKey: accelerated.metaKey }))
+
+    const unknown = await runAutoSendCase({ autoSend: true, delay: 0, cancel: false, seesTranscribing: true, busy: 'enter', shellBusyEnter: null })
+    check('an unreadable shell setting sends nothing', unknown.enterEvents.length === 0 && unknown.submitted.length === 0, JSON.stringify({ enter: unknown.enterEvents.length, submitted: unknown.submitted.length }))
+
     const queued = await runAutoSendCase({ autoSend: true, delay: 0, cancel: false, seesTranscribing: true, busy: 'queue' })
     check('queue mode keeps the official submit path', queued.submitted.length >= 1 && queued.enterEvents.length === 0, JSON.stringify({ enter: queued.enterEvents.length, submitted: queued.submitted.length }))
   }
 }
 
-console.log(process.exitCode ? 'FAILURES' : 'ALL PASS (cases 1-21, 22)')
+// ---- Case 23: 按住说话（松开结束、短按取消、失焦兜底） -----------------------
+async function makeHoldCase({ hotkey = 'ctrl+F8', holdMinMs = 200 } = {}) {
+  const { doc, win, keydown, keyup, blur } = makeDom()
+  const made = makeReact()
+  let phase = null
+  const input = { draft: 'existing draft', draftRev: 1, phase: 'plain', attachmentIds: [] }
+  const plugin = load({ React: made.React, doc, win })
+  const applied = makeCtx({
+    available: true,
+    configForms: makeForms(hotkey, { triggerMode: 'hold', holdMinMs }),
+  })
+  plugin.apply(applied.ctx)
+  const composer = mountComposer({
+    made, applied, input,
+    getPhase: () => phase,
+    setPhase: (next) => { phase = next },
+  })
+  await flush()
+  return { doc, win, keydown, keyup, blur, composer, getPhase: () => phase, setPhase: (next) => { phase = next } }
+}
+{
+  const short = await makeHoldCase()
+  pressKey(short.keydown, { key: 'F8', ctrlKey: true })
+  check('hold mode starts recording on keydown', short.getPhase() === 'recording', JSON.stringify(short.composer.clicks))
+  releaseKey(short.keyup, { key: 'F8', ctrlKey: true })
+  await wait(40)
+  check('a too-short hold cancels instead of transcribing',
+    short.getPhase() === null && short.composer.clicks.includes('cancel') && !short.composer.clicks.includes('stop'),
+    JSON.stringify(short.composer.clicks))
+
+  const long = await makeHoldCase()
+  pressKey(long.keydown, { key: 'F8', ctrlKey: true })
+  await wait(250)
+  releaseKey(long.keyup, { key: 'F8', ctrlKey: true })
+  check('releasing after the threshold stops and transcribes',
+    long.composer.clicks.includes('stop') && !long.composer.clicks.includes('cancel'),
+    JSON.stringify(long.composer.clicks))
+
+  const blurred = await makeHoldCase()
+  pressKey(blurred.keydown, { key: 'F8', ctrlKey: true })
+  await wait(250)
+  fireBlur(blurred.blur)
+  check('window blur stops a held recording instead of leaving it on',
+    blurred.composer.clicks.includes('stop'), JSON.stringify(blurred.composer.clicks))
+
+  const strict = await makeHoldCase({ holdMinMs: 1000 })
+  pressKey(strict.keydown, { key: 'F8', ctrlKey: true })
+  await wait(250)
+  releaseKey(strict.keyup, { key: 'F8', ctrlKey: true })
+  check('a full-second threshold still treats a 250ms press as accidental',
+    strict.composer.clicks.includes('cancel') && !strict.composer.clicks.includes('stop'),
+    JSON.stringify(strict.composer.clicks))
+
+  const numpad = await makeHoldCase({ hotkey: 'ctrl+numenter' })
+  check('numpad Enter is a distinct recorded binding', numpad.win.__voiceHotkey.hotkey === 'Ctrl+NumEnter',
+    String(numpad.win.__voiceHotkey.hotkey))
+}
+
+console.log(process.exitCode ? 'FAILURES' : 'ALL PASS (cases 1-23)')

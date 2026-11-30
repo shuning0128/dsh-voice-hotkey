@@ -2,13 +2,16 @@ window.__ModuleLoader__.load({
   id: '@shuning0128/dsh-voice-hotkey',
   factory(require) {
     const React = require('react')
-    // Shell-provided design atoms (Button/Input exist since 0.2.1); fall back to
-    // plain elements if an older shell does not share the package.
+    // Shell-provided design atoms (Button/Input); fall back to plain elements
+    // when an older shell does not expose the package.
     let Primitives = {}
     try { Primitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch (error) { Primitives = {} }
     // aria-label of the dictation control in every locale the voice-input plugin ships.
     const START = /^(开始录音|Start recording|Empezar a grabar|Commencer l'enregistrement|Starten Sie die Aufnahme|Начать запись|Comece a gravar|録音を開始)$/
     const STOP = /^(停止并识别|Stop and transcribe|Detener y transcribir|Arrêtez et transcrivez|Stoppen Sie und transkribieren Sie|Остановись и перепиши|Pare e transcreva|停止して文字起こし)$/
+    // The first button in an active voice row discards the take. Keep a label
+    // match for the locales we know, and fall back to that first button below.
+    const CANCEL = /^(取消|Cancel|Cancelar|Annuler|Abbrechen|Отмена|Отменить|キャンセル|취소|Discard|Descartar|Ignorer|Verwerfen|破棄|버리기)$/iu
     const DEFAULT_HOTKEY = 'primary+F8'
     const ENTRY_IDS = ['voice-hotkey', 'include:voice-hotkey']
     const IS_MAC = /mac/iu.test(navigator.platform || '') || /mac os/iu.test(navigator.userAgent)
@@ -150,21 +153,40 @@ window.__ModuleLoader__.load({
     // ---- 识别完成后自动发送 ---------------------------------------------------
     // Auto-send is deliberately fail-closed: an idle voice row alone is not proof
     // that text was inserted. The session draft must advance after transcribing,
-    // then remain unchanged until the formal session submit API is called.
+    // then remain unchanged until the submit path (API or synthesized Enter) runs.
     let autoSend = false
     let autoSendDelaySeconds = 0
-    // 繁忙时的发送方式：'queue' 走会话官方提交接口（消息进队列）；'enter' 合成回车，
-    // 与用户按回车同一条路径——繁忙时是排队还是插队由 DSH 设置「繁忙时的发送行为」决定。
+    // 繁忙时的发送方式：'queue' 走会话官方提交接口（繁忙时进入队列）；'enter' 合成
+    // Enter/Ctrl+Enter 走编辑器提交路径，繁忙时插队（具体按键由 DSH 设置决定）。
     let autoSendBusy = 'queue'
+    // 触发方式：toggle=按一次开始、再按一次停止；hold=按住录音、松开结束。
+    let triggerMode = 'toggle'
+    let holdMinMs = 200
+    // configForms / shortcuts 在 apply 时注入；保存时同步读取官方快捷键目录。
+    let shellConfigForms
+    let shortcutService
+    let holdState
     let autoSession
     let autoSendTimer
     let dictationWatcher
     let pendingAutoSend = false
 
-    const MAX_AUTO_SEND_DELAY = 600
+    const MAX_AUTO_SEND_DELAY = 60
+    const HOLD_MIN_DEFAULT = 200
+    const HOLD_MIN_OPTIONS = [200, 300, 400, 500, 600, 800, 1000]
+    const MAX_HOLD_MS = 120000
     function clampDelay(value) {
       const number = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0
       return number < 0 ? 0 : number > MAX_AUTO_SEND_DELAY ? MAX_AUTO_SEND_DELAY : number
+    }
+    // 固定档位：老配置里的 0 或非整档值落到最近的一档，避免选择框出现空值。
+    function clampHoldMin(value) {
+      const number = typeof value === 'number' && Number.isFinite(value) ? value : HOLD_MIN_DEFAULT
+      let best = HOLD_MIN_OPTIONS[0]
+      for (const option of HOLD_MIN_OPTIONS) {
+        if (Math.abs(option - number) < Math.abs(best - number)) best = option
+      }
+      return best
     }
 
     function attachmentKey(input) {
@@ -201,9 +223,30 @@ window.__ModuleLoader__.load({
     }
 
     // 合成键盘事件在没有 KeyboardEvent 的环境里退化成普通对象，方便单测。
-    function makeEnterEvent() {
+    // accelerated 只设一个修饰键：DSH keymap 会把 ctrl+meta 同时按下当成
+    // AltGraph 一类组合直接吞掉，必须按平台二选一。
+    function makeEnterEvent(accelerated) {
       const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }
+      if (accelerated) {
+        if (IS_MAC) init.metaKey = true
+        else init.ctrlKey = true
+      }
       try { return new KeyboardEvent('keydown', init) } catch (error) { return { type: 'keydown', ...init } }
+    }
+
+    function readShellBusyEnter() {
+      if (!shellConfigForms || typeof shellConfigForms.get !== 'function') return undefined
+      let snap
+      try {
+        const form = shellConfigForms.get('ui-conversation')
+        snap = form && typeof form.getSnapshot === 'function' ? form.getSnapshot() : undefined
+      } catch (error) {
+        return undefined
+      }
+      const value = snap && snap.value
+      return value && (value.busyEnter === 'queue' || value.busyEnter === 'steer')
+        ? value.busyEnter
+        : undefined
     }
 
     function sendDraft(session) {
@@ -227,14 +270,21 @@ window.__ModuleLoader__.load({
         return false
       }
       try {
-        // 插队发送：走回车的原路，繁忙时是排队还是插队由 DSH 设置决定。
-        // 编辑器不在时退回官方提交接口——宁可排队，也不把识别结果丢掉。
+        // 插队发送：走编辑器的提交路径。壳设置为「排队」时用 Ctrl/⌘+Enter
+        // 临时反向，设置为「插话」时直接回车。读取不到设置就不猜，避免用户
+        // 以为插队、实际却进了队列。
         if (autoSendBusy === 'enter' && session.editor
           && typeof session.editor.dispatchEvent === 'function') {
+          const shellBusyEnter = readShellBusyEnter()
+          if (shellBusyEnter === undefined) {
+            showHint('无法读取 DSH 的「繁忙时的发送行为」设置，未自动发送，请手动发送。', 'status')
+            return false
+          }
           try { if (typeof session.editor.focus === 'function') session.editor.focus() } catch (error) { /* ignore */ }
-          session.editor.dispatchEvent(makeEnterEvent())
+          session.editor.dispatchEvent(makeEnterEvent(shellBusyEnter === 'queue'))
           return true
         }
+        // 编辑器不在时退回官方提交接口——宁可排队，也不把识别结果丢掉。
         const result = actions.submit()
         if (result && typeof result.catch === 'function') {
           result.catch(() => showHint('自动发送失败，请手动发送。', 'status'))
@@ -305,6 +355,138 @@ window.__ModuleLoader__.load({
       if (dictationWatcher && typeof dictationWatcher.unref === 'function') dictationWatcher.unref()
     }
 
+    // ---- 按住说话 -------------------------------------------------------------
+    // 按下触发键开始，松开结束。短于最短按住时长的录音直接取消，不进入识别；
+    // 失去焦点、窗口隐藏或超过最长录音时长时按“松开”处理，避免一直录下去。
+    function cancelHoldTake(session) {
+      if (!session) return false
+      const row = voiceRow(session.root)
+      if (!row) return false
+      const phase = row.getAttribute('data-voice-activity')
+      if (phase !== 'recording' && phase !== 'requesting') return false
+      // The first button in an active row is cancel/discard; its aria-label is
+      // localized, so try the label table first and that structural fallback second.
+      let cancel = findButton(CANCEL, session.root)
+      if (!cancel && typeof session.root.querySelectorAll === 'function') {
+        const buttons = session.root.querySelectorAll('button')
+        cancel = buttons && buttons.length > 0 ? buttons[0] : undefined
+      }
+      if (!cancel || buttonDisabled(cancel)) return false
+      cancel.click()
+      return true
+    }
+
+    // The voice row is rendered a tick after the trigger; if the key is released
+    // immediately, retry briefly instead of leaving a recording running.
+    function settleHold(held, attempt) {
+      if (holdState !== held) return
+      if (held.timer !== undefined) { clearTimeout(held.timer); held.timer = undefined }
+      const session = held.session
+      if (!sameComposer(session)) {
+        holdState = undefined
+        cancelAutoSend(false)
+        return
+      }
+      const row = voiceRow(session.root)
+      const phase = row ? row.getAttribute('data-voice-activity') : undefined
+      if (!row && attempt < 10) {
+        held.timer = setTimeout(() => settleHold(held, attempt + 1), 50)
+        if (held.timer && typeof held.timer.unref === 'function') held.timer.unref()
+        return
+      }
+      holdState = undefined
+      if (!held.force && holdMinMs > 0 && Date.now() - held.startedAt < holdMinMs) {
+        cancelHoldTake(session)
+        cancelAutoSend(false)
+        showHint('按住时间太短（少于 ' + holdMinMs + ' 毫秒），本次录音已取消。', 'status')
+        return
+      }
+      if (phase === 'recording') {
+        const stop = findButton(STOP, session.root)
+        if (stop && !buttonDisabled(stop)) {
+          stop.click()
+        } else {
+          cancelAutoSend(false)
+          showHint('找不到停止录音按钮，请使用语音工具条。', 'status')
+        }
+        return
+      }
+      if (phase === 'requesting') {
+        cancelHoldTake(session)
+        cancelAutoSend(false)
+        return
+      }
+      if (!row || phase === 'feedback') cancelAutoSend(false)
+    }
+
+    function stopHold(force) {
+      const held = holdState
+      if (!held) return
+      if (force) held.force = true
+      settleHold(held, 0)
+    }
+
+    function beginHold(session, event) {
+      if (!session) {
+        showHint('找不到当前会话的语音输入框，请先点击一个输入框。', 'status')
+        return true
+      }
+      if (holdState) return true
+      const activeRow = voiceRow(session.root)
+      if (activeRow) {
+        const phase = activeRow.getAttribute('data-voice-activity')
+        if (phase === 'recording') {
+          showHint('已经在录音；按住说话只负责开始，停止请松开触发键或使用语音工具条。', 'status')
+          return true
+        }
+        if (phase === 'requesting') {
+          showHint('正在等待麦克风权限，请稍候再按住。', 'status')
+          return true
+        }
+        if (phase === 'transcribing') {
+          showHint('正在识别语音，请稍候。', 'status')
+          return true
+        }
+        if (phase === 'feedback') {
+          showHint('请先处理语音工具条上的识别结果或错误提示。', 'status')
+          return true
+        }
+      }
+      cancelAutoSend(false)
+      const problem = toggle(session)
+      if (problem !== undefined) {
+        showHint(problem, 'status')
+        return true
+      }
+      holdState = {
+        session,
+        startedAt: Date.now(),
+        code: event && typeof event.code === 'string' ? event.code : '',
+        key: event && typeof event.key === 'string' ? event.key : '',
+        button: event && typeof event.button === 'number' ? event.button : undefined,
+        timer: undefined,
+      }
+      holdState.timer = setTimeout(() => stopHold(true), MAX_HOLD_MS)
+      if (holdState.timer && typeof holdState.timer.unref === 'function') holdState.timer.unref()
+      if (autoSend) {
+        if (!autoSendSupported(session)) {
+          showHint('当前版本无法确认会话草稿，已停用本次自动发送；热键仍可使用。', 'status')
+        } else {
+          watchDictation(session)
+        }
+      }
+      return true
+    }
+
+    function cleanupHold() {
+      const held = holdState
+      if (!held) return
+      holdState = undefined
+      if (held.timer !== undefined) { clearTimeout(held.timer); held.timer = undefined }
+      cancelHoldTake(held.session)
+      cancelAutoSend(false)
+    }
+
     // Keys without a printable character report a name in `event.key` ('ArrowUp',
     // 'PageDown', ' '). Users may type that name or a short alias.
     const NAMED_KEYS = {
@@ -327,8 +509,8 @@ window.__ModuleLoader__.load({
       PageUp: 'PgUp', PageDown: 'PgDn', Insert: 'Ins', Delete: 'Del',
       Backspace: 'Backspace', Tab: 'Tab', Enter: 'Enter', ' ': 'Space',
     }
-    // Printable ASCII that is neither a letter nor a digit: the only keys that
-    // may be used without a modifier.
+    // Printable ASCII that is neither a letter nor a digit; parsed as a symbol
+    // key and mapped back through SHIFTED when capturing.
     const SYMBOL_KEY = /^[!-/:-@[-`{-~]$/u
     // What `event.key` becomes when Shift is held for those symbols (US layout).
     const SHIFTED = {
@@ -345,24 +527,17 @@ window.__ModuleLoader__.load({
       nummul: 'NumpadMultiply', numstar: 'NumpadMultiply',
       numdiv: 'NumpadDivide',
       numdot: 'NumpadDecimal', numdecimal: 'NumpadDecimal',
+      numenter: 'NumpadEnter',
+      numequal: 'NumpadEqual',
+      numcomma: 'NumpadComma',
     }
     const NUMPAD_LABELS = {
       Numpad0: 'Num0', Numpad1: 'Num1', Numpad2: 'Num2', Numpad3: 'Num3', Numpad4: 'Num4',
       Numpad5: 'Num5', Numpad6: 'Num6', Numpad7: 'Num7', Numpad8: 'Num8', Numpad9: 'Num9',
       NumpadAdd: 'Num+', NumpadSubtract: 'Num-', NumpadMultiply: 'Num*',
       NumpadDivide: 'Num/', NumpadDecimal: 'Num.',
+      NumpadEnter: 'NumEnter', NumpadEqual: 'Num=', NumpadComma: 'Num,',
     }
-    // 浏览器自己吃掉的组合：网页里 preventDefault 拦不住（关标签页、切标签页、
-    // 刷新、开发者工具、缩放等）。桌面壳不受这些限制，只在 Web 上拒绝。
-    const BROWSER_RESERVED = new Set([
-      'w', 'shift+w', 't', 'shift+t', 'n', 'shift+n',
-      'tab', 'shift+tab', 'pageup', 'pagedown',
-      'l', 'r', 'shift+r', 'f', 'p', 's', 'o', 'j', 'u', 'd', 'h', 'e', 'k', 'g', 'i',
-      'shift+i', 'shift+j', 'shift+c',
-      'f4', 'f5', 'f11', 'f12',
-      '=', '-', '0', 'shift+=',
-      '1', '2', '3', '4', '5', '6', '7', '8', '9',
-    ])
     // 鼠标按键：DOM 的 mousedown 用 button 序号（0 左 1 中 2 右 3 后退 4 前进）。
     // 留成一张表，以后要加别的输入源（数位板、遥控器）也在这里登记即可。
     const MOUSE_KEYS = {
@@ -416,10 +591,7 @@ window.__ModuleLoader__.load({
     const NUMPAD_NAME_BY_CODE = (() => {
       const table = {}
       for (const [alias, code] of Object.entries(NUMPAD_KEYS)) {
-        if (/^num[0-9]$/u.test(alias) || code === 'NumpadAdd' || code === 'NumpadSubtract'
-          || code === 'NumpadMultiply' || code === 'NumpadDivide' || code === 'NumpadDecimal') {
-          if (table[code] === undefined) table[code] = alias
-        }
+        if (code.startsWith('Numpad') && table[code] === undefined) table[code] = alias
       }
       table.NumpadAdd = 'num+'
       table.NumpadSubtract = 'num-'
@@ -458,7 +630,7 @@ window.__ModuleLoader__.load({
      */
     function parseHotkeyDetailed(text) {
       if (typeof text !== 'string') return { error: '键位必须是文本' }
-      // 空值是有意义的：表示不绑定任何键（网页版的默认状态）。
+      // 空值是有意义的：表示不绑定任何键（所有平台的默认状态）。
       if (text.trim() === '') return { binding: null }
       // 「num+」和主键区「+」本身都带加号，先换成不含分隔符的写法。
       // 主键区加号可写成 ctrl++ 或 ctrl+plus。
@@ -512,37 +684,12 @@ window.__ModuleLoader__.load({
         return { error: '键位必须带 Ctrl、Alt 或 ⌘；Shift 不算，光按会和打字/快捷键冲突（'
           + (IS_WEB ? '鼠标侧键可以单按' : '鼠标侧键、右键可以单按') + '）' }
       }
-      if (IS_WEB) {
-        const reserved = browserReserved(binding)
-        if (reserved !== undefined) {
-          return { error: '这是浏览器自己保留的组合（' + reserved + '），网页里绑它不会生效。桌面端不受此限。' }
-        }
-      }
       return { binding }
     }
 
     function parseHotkey(text) {
       const parsed = parseHotkeyDetailed(text)
       return parsed.error === undefined ? parsed.binding : null
-    }
-
-    // Returns a human hint when the binding collides with a combo the browser keeps
-    // for itself. Ctrl and Cmd carry the same actions; Alt alone is mostly free
-    // (Alt+F4 closes the window at the OS level, so that one is listed too).
-    function browserReserved(binding) {
-      if (binding.code !== undefined || binding.mouse !== undefined) return undefined
-      const base = binding.key.toLowerCase()
-      const token = (binding.shift ? 'shift+' : '') + base
-      const prettyKey = base.length === 1
-        ? base.toUpperCase()
-        : base.charAt(0).toUpperCase() + base.slice(1)
-      if (binding.alt && !binding.ctrl && !binding.meta) {
-        return base === 'f4' ? 'Alt+F4' : undefined
-      }
-      if (!binding.ctrl && !binding.meta) return undefined
-      if (!BROWSER_RESERVED.has(token)) return undefined
-      const mod = binding.ctrl ? 'Ctrl' : (IS_MAC ? '⌘' : 'Meta')
-      return [mod, binding.shift ? 'Shift' : '', prettyKey].filter(Boolean).join('+')
     }
 
     function keyLabel(binding) {
@@ -588,7 +735,8 @@ window.__ModuleLoader__.load({
     }
 
     const BUNDLE_CONFIG_KEY = '@shuning0128/dsh-voice-hotkey'
-    // What the default key is called on this client, instead of the abstract 'primary+F8'.
+    // This client's spelling of DEFAULT_HOTKEY, used in labels and error examples;
+    // it is not a bound default.
     const DEFAULT_INPUT = IS_MAC ? 'meta+F8' : 'ctrl+F8'
     // 所有平台都不设默认键位：键位由用户自己录一次，免得替用户猜一个撞车的组合。
     // 留空表示不绑定（功能停用，但也绝不抢键）。
@@ -770,9 +918,9 @@ window.__ModuleLoader__.load({
       return hotkeyLabel
     }
 
-    // 官方快捷键目录冲突提示（读 @deepseek-ai/dsh-client-shortcuts 的活数据）。
-    // '' = 没有冲突或无法判断；非空 = 给用户看的一句话。只提示，不拦截：
-    // 键位仍按原样生效，冲突时两边都会响应，换不换键由用户决定。
+    // 官方快捷键目录的实时冲突提示（读 @deepseek-ai/dsh-client-shortcuts 的活数据）。
+    // '' = 没有冲突或无法判断；非空 = 配置页/徽标上的一句话。保存时的硬校验
+    // 走 checkOfficialBinding()；这里只负责已保存键位的持续提示，不自动解绑。
     let conflictText = ''
     const conflictListeners = new Set()
     function setConflictText(next) {
@@ -790,6 +938,71 @@ window.__ModuleLoader__.load({
         return () => conflictListeners.delete(bump)
       }, [])
       return conflictText
+    }
+
+    function officialConflictLabels(ids) {
+      if (!Array.isArray(ids) || ids.length === 0) return ''
+      let rows = []
+      try {
+        if (shortcutService && shortcutService.catalog
+          && typeof shortcutService.catalog.getSnapshot === 'function') {
+          const snapshot = shortcutService.catalog.getSnapshot()
+          if (Array.isArray(snapshot)) rows = snapshot
+        }
+      } catch (error) { /* labels fall back to ids */ }
+      const labels = ids.map((id) => {
+        const row = rows.find((item) => item && item.id === id)
+        return (row && row.label) || id
+      })
+      return labels.slice(0, 3).join('、') + (labels.length > 3 ? ' 等' : '')
+    }
+
+    function officialIssueMessage(issue) {
+      if (issue === 'modifier-required') {
+        return '这个组合必须带 Ctrl、Alt 或 ⌘（Shift 不算），无法保存。'
+      }
+      if (issue === 'reserved') {
+        return '这个组合被系统或浏览器保留，无法保存，请换一个。'
+      }
+      if (issue === 'unsupported-browser') {
+        return '网页版不支持这个组合，无法保存；请换一个键或使用桌面版。'
+      }
+      if (issue === 'unsupported-key') {
+        return '官方快捷键目录不支持这个键，无法保存。'
+      }
+      return '官方快捷键目录判定这个组合不可用（' + issue + '），无法保存。'
+    }
+
+    // 返回 { ok, checked, message }。checked=false 表示官方服务当前不可用：
+    // 按约定允许保存，但界面要说明“无法检查”，不能假装校验过。
+    // 鼠标键、小键盘等映射不到官方物理键时也返回 checked=true：官方目录
+    // 本来就管不到它们，不存在“没查到”的歧义。
+    function checkOfficialBinding(binding) {
+      if (!binding) return { ok: true, checked: true }
+      const official = toOfficialBinding(binding)
+      if (official === null) return { ok: true, checked: true }
+      if (!shortcutService || typeof shortcutService.describeBinding !== 'function') {
+        return { ok: true, checked: false }
+      }
+      let described
+      try {
+        described = shortcutService.describeBinding(official)
+      } catch (error) {
+        return { ok: true, checked: false }
+      }
+      const issue = described && described.issue
+      if (issue) {
+        return { ok: false, checked: true, message: '无法保存：' + officialIssueMessage(issue) }
+      }
+      const conflicts = described && Array.isArray(described.conflicts) ? described.conflicts : []
+      if (conflicts.length > 0) {
+        return {
+          ok: false,
+          checked: true,
+          message: '无法保存：这个组合已被「' + officialConflictLabels(conflicts) + '」占用，请换一个键。',
+        }
+      }
+      return { ok: true, checked: true }
     }
 
     /**
@@ -956,15 +1169,21 @@ window.__ModuleLoader__.load({
       const setState = (next, bad) => {
         setStateRaw(next)
         setStateBad(bad === true || (bad === undefined
-          && (next.startsWith('无法使用') || next.startsWith('这个') || next.startsWith('请先') || next.includes('失败'))))
+          && (next.startsWith('无法使用') || next.startsWith('无法保存') || next.startsWith('这个')
+            || next.startsWith('请先') || next.includes('失败'))))
       }
       const [recording, setRecording] = React.useState(false)
+      const [helpSection, setHelpSection] = React.useState(null)
+      const [tip, setTip] = React.useState(null)
+      const helpRef = React.useRef(null)
       // 手动输入模式：默认关。录制框默认只收真实按键；有的键不好按出来
       // （小键盘、组合太长），允许切到手动直接写键位文本。
       const [manual, setManual] = React.useState(false)
       const [delayText, setDelayText] = React.useState(String(clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)))
       const savedDelay = clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)
       React.useEffect(() => { setDelayText(String(savedDelay)) }, [savedDelay])
+      const savedHoldMin = clampHoldMin(snap && snap.value ? snap.value.holdMinMs : HOLD_MIN_DEFAULT)
+      const trigger = snap && snap.value && snap.value.triggerMode === 'hold' ? 'hold' : 'toggle'
       // 延时框每次按键都写配置会产生一串写入请求（0 → 06 → 060）：攒 400ms 再落盘，
       // 失焦时立即补写一次，看到的结果一样但请求少得多。
       const delayCommit = React.useState(() => ({ timer: undefined }))[0]
@@ -981,7 +1200,7 @@ window.__ModuleLoader__.load({
       }
       React.useEffect(() => { setText(current) }, [current])
       // 光标放进输入框就等于在录制：直接按想要的组合即可，不用背写法，也不用点按钮。
-      // 左右键单击放行，免得点保存/取消时被自己吞掉；Esc 取消本次录制。
+      // 裸左键单击留给界面使用，免得点保存/取消时被自己吞掉；Esc 取消本次录制。
       React.useEffect(() => {
         if (!recording) return undefined
         const accept = (raw, isMouse) => {
@@ -1051,18 +1270,32 @@ window.__ModuleLoader__.load({
           setState('无法使用：' + parsed.error)
           return
         }
+        const official = checkOfficialBinding(parsed.binding)
+        if (!official.ok) {
+          setState(official.message)
+          return
+        }
         setState('保存中…')
         try {
           const ok = await mutate([{ op: 'set', path: ['hotkey'], value: text }])
-          setState(ok ? '已保存，立即生效。' : '保存失败，请重试。')
+          setState(ok
+            ? (official.checked ? '已保存，立即生效。' : '已保存，立即生效；当前无法检查官方快捷键目录。')
+            : '保存失败，请重试。')
         } catch (error) {
           setState('保存失败，请重试。')
         }
       }
       const reset = async () => {
-        setState('保存中…')
         const parsed = parseHotkeyDetailed(savedDefault)
         const value = parsed.error !== undefined || parsed.binding === null ? '' : savedDefault
+        if (value !== '') {
+          const official = checkOfficialBinding(parsed.binding)
+          if (!official.ok) {
+            setState(official.message)
+            return
+          }
+        }
+        setState('保存中…')
         try {
           const ok = await mutate([{ op: 'set', path: ['hotkey'], value }])
           if (ok) setText(value === '' ? '' : friendlyText(value))
@@ -1088,6 +1321,11 @@ window.__ModuleLoader__.load({
           setState('请先录制一个可用的键位，再设为默认。')
           return
         }
+        const official = checkOfficialBinding(parsed.binding)
+        if (!official.ok) {
+          setState(official.message)
+          return
+        }
         setState('保存中…')
         try {
           const ok = await mutate([{ op: 'set', path: ['defaultHotkey'], value: text }])
@@ -1107,6 +1345,12 @@ window.__ModuleLoader__.load({
           setState('保存失败，请重试。')
         }
       }
+      // 实时预检：录制/手动输入一形成完整键位就查官方目录，别等点保存才红。
+      // 空值和写了一半的文本不预检，避免用户刚敲一个 ctrl 就闪错。
+      const draftParsed = text.trim() === '' ? undefined : parseHotkeyDetailed(text)
+      const draftBinding = draftParsed && draftParsed.binding ? draftParsed.binding : null
+      const draftOfficial = draftBinding ? checkOfficialBinding(draftBinding) : null
+      const restriction = draftOfficial && !draftOfficial.ok ? draftOfficial.message : ''
       const inputProps = {
         value: text,
         readOnly: !manual,
@@ -1118,7 +1362,12 @@ window.__ModuleLoader__.load({
             setText(next)
             if (next.trim() === '') { setState(''); return }
             const parsed = parseHotkeyDetailed(next)
-            setState(parsed.error !== undefined ? '无法使用：' + parsed.error : '写法可用，点「保存」生效。')
+            if (parsed.error !== undefined) {
+              setState('无法使用：' + parsed.error, true)
+              return
+            }
+            const official = checkOfficialBinding(parsed.binding)
+            setState(official.ok ? '写法可用，点「保存」生效。' : official.message, !official.ok)
           }
           : () => {},
         onFocus: manual
@@ -1130,9 +1379,11 @@ window.__ModuleLoader__.load({
         onBlur: manual ? undefined : () => setRecording(false),
         spellCheck: false,
         title: manual ? '直接输入键位，例如 ctrl+alt+P' : '点击后按下所需组合',
+        'aria-invalid': restriction !== '' ? true : undefined,
         style: {
           width: '240px', fontFamily: 'monospace', marginRight: '8px',
           cursor: manual ? 'text' : 'pointer',
+          borderColor: restriction !== '' ? DANGER : undefined,
         },
       }
       const input = Primitives.Input
@@ -1141,22 +1392,23 @@ window.__ModuleLoader__.load({
           ...inputProps,
           style: {
             ...inputProps.style, padding: '6px 10px', borderRadius: '6px',
-            border: '1px solid var(--dsh-border, #555)', background: 'transparent', color: 'inherit',
+            border: '1px solid ' + (restriction !== '' ? DANGER : 'var(--dsh-border, #555)'),
+            background: 'transparent', color: 'inherit',
           },
         })
-      const button = (label, onClick, variant) => {
+      const button = (label, onClick, variant, disabled) => {
         if (Primitives.Button) {
           return React.createElement(Primitives.Button, {
-            variant: variant || 'outline', size: 'md', onClick,
-            style: { marginRight: '8px' },
+            variant: variant || 'outline', size: 'md', onClick, disabled: Boolean(disabled),
+            style: { marginRight: '8px', opacity: disabled ? 0.5 : undefined },
           }, label)
         }
         return React.createElement('button', {
-          type: 'button', onClick,
+          type: 'button', onClick, disabled: Boolean(disabled),
           style: {
-            padding: '6px 14px', borderRadius: '6px', cursor: 'pointer',
+            padding: '6px 14px', borderRadius: '6px', cursor: disabled ? 'not-allowed' : 'pointer',
             border: '1px solid var(--dsh-border, #555)', background: 'transparent', color: 'inherit',
-            marginRight: '8px',
+            marginRight: '8px', opacity: disabled ? 0.5 : undefined,
           },
         }, label)
       }
@@ -1164,6 +1416,69 @@ window.__ModuleLoader__.load({
       const autoSendOn = Boolean(snap && snap.value && snap.value.autoSend === true)
       const autoSendDelay = clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)
       const autoSendBusy = snap && snap.value && snap.value.autoSendBusy === 'enter' ? 'enter' : 'queue'
+      const tipButton = (key, label) => React.createElement('button', {
+        type: 'button',
+        'aria-label': label,
+        'aria-expanded': tip === key,
+        onClick: (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          setTip(tip === key ? null : key)
+        },
+        style: {
+          width: '22px', height: '22px', padding: 0, marginLeft: '4px',
+          borderRadius: '50%', cursor: 'pointer', lineHeight: 1,
+          border: '1px solid var(--dsh-border, #555)', background: 'transparent',
+          color: 'var(--dsw-alias-label-secondary, #a3a3a3)', fontSize: '12px',
+        },
+      }, '?')
+      const triggerBlock = React.createElement('div', {
+        style: { marginTop: '14px', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '12px', fontSize: '13px' },
+      },
+        React.createElement('label', {
+          style: { display: 'flex', alignItems: 'center', gap: '8px', lineHeight: 1.4 },
+        },
+          '触发方式：',
+          React.createElement('select', {
+            value: trigger,
+            'aria-label': '触发方式',
+            onChange: (event) => {
+              void setAutoSendOptions('triggerMode', event.target.value === 'hold' ? 'hold' : 'toggle')
+            },
+            style: { height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box' },
+          },
+            React.createElement('option', { value: 'toggle' }, '按一次切换'),
+            React.createElement('option', { value: 'hold' }, '按住说话')),
+          tipButton('trigger', '触发方式说明')),
+        trigger === 'hold'
+          ? React.createElement('label', {
+            style: { display: 'flex', alignItems: 'center', gap: '6px', lineHeight: 1.4 },
+          },
+            '最短按住时长：',
+            React.createElement('select', {
+              value: String(savedHoldMin),
+              'aria-label': '最短按住时长毫秒',
+              onChange: (event) => {
+                const next = clampHoldMin(Number(event.target.value))
+                if (next !== savedHoldMin) void setAutoSendOptions('holdMinMs', next)
+              },
+              style: { width: '86px', height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box' },
+            }, HOLD_MIN_OPTIONS.map((option) => React.createElement('option', {
+              key: option,
+              value: String(option),
+            }, String(option)))),
+            '毫秒',
+            tipButton('hold', '最短按住时长说明'))
+          : null,
+        (tip === 'trigger' || tip === 'hold') ? React.createElement('p', {
+          role: 'note',
+          style: { flexBasis: '100%', margin: 0, fontSize: '12px', lineHeight: 1.6, opacity: 0.8 },
+        }, tip === 'trigger'
+          ? (trigger === 'hold'
+            ? '按住触发键录音，松开结束并识别。'
+            : '按一次开始录音，再按一次停止并识别。')
+          : '短于该时长的按压会取消本次录音，不插入、不发送。') : null)
+
       const autoSendBlock = React.createElement('div', {
         style: {
           marginTop: '14px', padding: '10px 12px', borderRadius: '8px',
@@ -1171,14 +1486,28 @@ window.__ModuleLoader__.load({
           fontSize: '13px',
         },
       },
-        // 一行三等分（顺序 1/2/3）：发送方式 | 延时 | 复选框+文字。
+        React.createElement('label', {
+          style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', lineHeight: 1.4 },
+        },
+          React.createElement('input', {
+            type: 'checkbox',
+            checked: autoSendOn,
+            'aria-label': '识别完成后自动发送',
+            onChange: (event) => { void setAutoSendOptions('autoSend', event.target.checked) },
+          }),
+          '识别完成后自动发送'),
         React.createElement('div', {
-          style: { marginTop: '8px', display: 'flex', alignItems: 'center', gap: '12px' },
+          style: {
+            marginTop: '10px', marginLeft: '22px', paddingLeft: '12px',
+            borderLeft: '2px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.25))',
+            display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '12px',
+            opacity: autoSendOn ? 1 : 0.55,
+          },
         },
           React.createElement('label', {
-            style: { flex: '1 1 0', display: 'flex', alignItems: 'center', gap: '6px', lineHeight: 1, minWidth: 0 },
+            style: { display: 'flex', alignItems: 'center', gap: '6px', lineHeight: 1.4 },
           },
-            '发送方式：',
+            '繁忙时发送：',
             React.createElement('select', {
               value: autoSendBusy,
               'aria-label': '自动发送方式',
@@ -1186,12 +1515,13 @@ window.__ModuleLoader__.load({
               onChange: (event) => {
                 void setAutoSendOptions('autoSendBusy', event.target.value === 'enter' ? 'enter' : 'queue')
               },
-              style: { flex: '1 1 auto', height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box', minWidth: 0 },
+              style: { height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box' },
             },
               React.createElement('option', { value: 'queue' }, '排队发送'),
-              React.createElement('option', { value: 'enter' }, '插队发送'))),
+              React.createElement('option', { value: 'enter' }, '插队发送')),
+            tipButton('busy', '繁忙时发送说明')),
           React.createElement('label', {
-            style: { flex: '1 1 0', display: 'flex', alignItems: 'center', gap: '6px', lineHeight: 1, minWidth: 0 },
+            style: { display: 'flex', alignItems: 'center', gap: '6px', lineHeight: 1.4 },
           },
             '发送延时：',
             React.createElement('input', {
@@ -1222,31 +1552,103 @@ window.__ModuleLoader__.load({
                 setDelayText(String(clamped))
                 if (clamped !== autoSendDelay) void setAutoSendOptions('autoSendDelay', clamped)
               },
-              style: { flex: '1 1 auto', width: '60px', height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box', minWidth: 0 },
+              style: { width: '64px', height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box' },
             }),
-            '秒'),
-          React.createElement('label', {
-            style: { flex: '1 1 0', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', cursor: 'pointer', fontSize: '13px', lineHeight: 1, minWidth: 0 },
-          },
-            React.createElement('input', {
-              type: 'checkbox',
-              checked: autoSendOn,
-              'aria-label': '识别完成后自动发送',
-              onChange: (event) => { void setAutoSendOptions('autoSend', event.target.checked) },
-            }),
-            '启用')),
-        React.createElement('p', {
-          style: { margin: '8px 0 0', fontSize: '12px', lineHeight: 1.6, opacity: 0.75 },
-        }, autoSendOn
-          ? ((autoSendDelay > 0
-            ? '识别完成 ' + autoSendDelay + ' 秒后自动发送（0 = 立即，最长 ' + MAX_AUTO_SEND_DELAY + ' 秒）；延时期间按 Esc 可取消本次发送。'
-            : '识别完成后立即发送（最长延时 ' + MAX_AUTO_SEND_DELAY + ' 秒）。')
-            + '录音被取消、未识别出文本、或因草稿变动导致插入失败时不发送。'
-            + (autoSendBusy === 'enter'
-              ? '插队发送在繁忙时模拟按一次回车；要真正插队，需把 DSH 设置「繁忙时的发送行为」设为「插话发送」，否则等同排队。'
-              : '排队发送在繁忙时进入消息队列。'))
-          : '未勾选时，识别结果仅插入输入框，发送由用户按下回车决定。'),
+            '秒',
+            tipButton('delay', '发送延时说明'))),
+        tip === null ? null : React.createElement('p', {
+          role: 'note',
+          style: { margin: '8px 0 0 22px', fontSize: '12px', lineHeight: 1.6, opacity: 0.8 },
+        }, tip === 'busy'
+          ? (autoSendBusy === 'enter'
+            ? '插队发送会读取 DSH 的「繁忙时的发送行为」；读取不到时不发送。仅在识别结果确认插入草稿后才发送；编辑器不可用时退回提交接口。'
+            : '繁忙时进入消息队列；仅在识别结果确认插入草稿后才发送。')
+          : '范围 0–60 秒，0 = 立即；倒计时期间按 Esc 取消。录音取消、未识别出文本、草稿变动或插入失败时不发送。'),
       )
+      const helpLink = (key, label) => React.createElement('button', {
+        type: 'button',
+        'aria-haspopup': 'dialog',
+        onClick: () => setHelpSection(key),
+        style: {
+          marginLeft: '8px', padding: 0, border: 0, background: 'none',
+          color: 'var(--dsw-alias-label-brand, #4c9aff)', fontSize: '12px',
+          fontWeight: 400, cursor: 'pointer', textDecoration: 'underline',
+        },
+      }, label || '说明')
+      const sectionHeader = (label, helpKey) => React.createElement('h4', {
+        style: {
+          display: 'flex', alignItems: 'center',
+          margin: '18px 0 10px', paddingBottom: '6px', fontSize: '13px', fontWeight: 600,
+          borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.25))',
+        },
+      }, label, helpKey ? helpLink(helpKey) : null)
+
+      useModalDialog(helpSection !== null, () => setHelpSection(null), helpRef)
+      const helpTitle = helpSection === 'input' ? '键位录入说明' : '键位设置说明'
+      const helpRows = helpSection === 'input'
+        ? [
+          '点击输入框后直接按下组合键，例如 Ctrl+Alt+P；录制中按 Esc 只取消本次录制。',
+          '不想按键时点「手动输入」，写 ctrl+alt+P 这类文本，再点「保存」。',
+          '输入框下的红字会说明当前键为什么不能保存；完整的键位规则见上方「键位设置 说明」。',
+        ]
+        : (helpSection === 'keys'
+        ? [
+          '键位由修饰键 + 一个按键组成，必须包含 Ctrl、Alt 或 ⌘；Shift 只能作为附加修饰键。',
+          '可用 F1–F12、字母、数字、符号键、方向键、Home/End、PgUp/PgDn、Ins/Del、Space、Tab、Enter。',
+          '小键盘用 num1–num0、num+、num-、num*、num/、num.、numenter、numequal、numcomma；与主键区互不影响。',
+          '鼠标用 mouse1–mouse5。侧键 mouse4/mouse5 可单按；桌面版右键 mouse3 可单按；左/中键和网页版右键必须配修饰键。',
+          '网页版的 Mouse4/Mouse5 可能被浏览器当作后退/前进，页面脚本无法可靠拦截；需要单按侧键时请用桌面版。',
+          '保存前会读取官方快捷键目录：命令冲突、系统/浏览器保留、网页不支持或缺少修饰键都会拒绝保存；服务不可用时允许保存，但会提示没有检查。',
+        ] : [])
+      const helpDialog = helpSection === null ? null : React.createElement('div', {
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-labelledby': 'voice-hotkey-help-title',
+        onClick: (event) => { if (event.target === event.currentTarget) setHelpSection(null) },
+        style: {
+          position: 'fixed', inset: 0, zIndex: 2147483000,
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          background: 'rgba(0, 0, 0, 0.45)',
+        },
+      },
+        React.createElement('div', {
+          ref: helpRef,
+          tabIndex: -1,
+          style: {
+            width: '480px', maxWidth: 'calc(100vw - 32px)', maxHeight: 'calc(100vh - 64px)', boxSizing: 'border-box',
+            overflowY: 'auto', padding: '20px 22px', borderRadius: '12px',
+            fontSize: '13px', lineHeight: 1.7,
+            background: 'var(--dsw-alias-bg-base, #1b1b1b)',
+            color: 'var(--dsw-alias-label-primary, #f5f5f5)',
+            border: '1px solid var(--dsw-alias-border-l2, #4a4a4a)',
+            boxShadow: '0 12px 40px rgba(0, 0, 0, 0.35)',
+          },
+        },
+          React.createElement('div', {
+            style: { display: 'flex', alignItems: 'flex-start', gap: '12px', marginBottom: '10px' },
+          },
+            React.createElement('h3', {
+              id: 'voice-hotkey-help-title',
+              style: { margin: 0, flex: 1, fontSize: '15px' },
+            }, helpTitle),
+            React.createElement('button', {
+              type: 'button',
+              'aria-label': '关闭',
+              title: '关闭',
+              onClick: () => setHelpSection(null),
+              style: {
+                width: '28px', height: '28px', padding: 0, marginTop: '-4px',
+                border: 0, borderRadius: '6px', background: 'transparent',
+                color: 'var(--dsw-alias-label-secondary, #a3a3a3)',
+                fontSize: '20px', lineHeight: 1, cursor: 'pointer',
+              },
+            }, '×')),
+          React.createElement('ul', { style: { margin: '0', paddingLeft: '20px' } },
+            helpRows.map((row, index) => React.createElement('li', {
+              key: index,
+              style: { marginBottom: '6px' },
+            }, row)))))
+
       return React.createElement('div', null,
         dep.settled && dep.ready === false
           ? React.createElement('p', {
@@ -1254,22 +1656,23 @@ window.__ModuleLoader__.load({
             style: { margin: '0 0 8px', color: DANGER },
           }, MISSING_TEXT)
           : null,
-        React.createElement('p', { style: { margin: '0 0 8px' } },
-          '按一次开始录音，再次按下停止并识别。保存后立即生效，无需重启。'),
-        React.createElement('p', { style: { margin: '0 0 8px' } },
-          '当前生效：', React.createElement('code', null,
-            effective !== null && effective !== undefined
-              ? displayHotkey(effective)
-              : (raw === '' ? '未绑定（已停用）' : '(无效)'))),
-        conflict === ''
-          ? null
-          : React.createElement('p', {
-            role: 'alert',
-            style: { margin: '0 0 8px', color: DANGER, fontSize: '13px', lineHeight: 1.6 },
-          }, '⚠ ' + conflict),
-        React.createElement('p', { style: { margin: '0 0 8px', opacity: 0.85 } },
-          '默认键位：', React.createElement('code', null, defaultLabel === '' ? '未设置' : defaultLabel)),
-        React.createElement('div', null, input,
+        sectionHeader('键位设置', 'keys'),
+        React.createElement('div', {
+          style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', rowGap: '8px' },
+        }, input,
+          React.createElement('button', {
+            type: 'button',
+            'aria-label': '键位录入说明',
+            title: '键位录入说明',
+            onClick: () => setHelpSection('input'),
+            style: {
+              width: '26px', height: '26px', marginRight: '8px', padding: 0,
+              borderRadius: '50%', cursor: 'pointer', lineHeight: 1,
+              border: '1px solid ' + (restriction !== '' ? DANGER : 'var(--dsh-border, #555)'),
+              background: 'transparent',
+              color: restriction !== '' ? DANGER : 'var(--dsw-alias-label-secondary, #a3a3a3)',
+            },
+          }, '?'),
           hintButton(manual ? '回到录制' : '手动输入', () => {
             const next = !manual
             setManual(next)
@@ -1278,11 +1681,36 @@ window.__ModuleLoader__.load({
               ? '已切换为手动输入：直接输入键位写法，点「保存」生效。'
               : '已切回录制：点击输入框后按下所需组合。')
           }, 'brand'),
-          button('保存', save),
-          button('设为默认', setAsDefault), button('恢复默认', reset), button('清空', clear)),
-        React.createElement('p', { style: { margin: '0 0 8px', opacity: 0.85, fontSize: '13px' } },
-          '鼠标键规则：mouse4、mouse5（后退/前进）可单按；'
-          + (IS_WEB ? '网页版里左/中/右键都需配修饰键。' : '桌面版里右键（mouse3）也可单按；左/中键需配修饰键。')),
+          button('保存', save, undefined, restriction !== '' || text.trim() === ''),
+          button('设为默认', setAsDefault, undefined, restriction !== ''), button('恢复默认', reset), button('清空', clear),
+          React.createElement('span', {
+            style: {
+              marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '6px',
+              fontSize: '13px', opacity: 0.85, whiteSpace: 'nowrap',
+            },
+          },
+            '默认键位：', React.createElement('code', null, defaultLabel === '' ? '未设置' : defaultLabel),
+            React.createElement('span', { style: { marginLeft: '12px' } }, '当前生效：'),
+            React.createElement('code', {
+              style: effective !== null && effective !== undefined
+                ? { color: 'var(--dsw-alias-label-success, #3fb950)' }
+                : undefined,
+            }, effective !== null && effective !== undefined
+              ? displayHotkey(effective)
+              : (raw === '' ? '未绑定（已停用）' : '(无效)')))),
+        restriction !== ''
+          ? React.createElement('p', {
+            role: 'alert',
+            style: { margin: '0 0 8px', color: DANGER, fontSize: '13px', lineHeight: 1.6 },
+          }, '⚠ ' + restriction)
+          : (conflict === ''
+            ? null
+            : React.createElement('p', {
+              role: 'alert',
+              style: { margin: '0 0 8px', color: DANGER, fontSize: '13px', lineHeight: 1.6 },
+            }, '⚠ ' + conflict)),
+        sectionHeader('录音与发送'),
+        triggerBlock,
         autoSendBlock,
         raw === ''
           ? React.createElement('p', {
@@ -1296,6 +1724,7 @@ window.__ModuleLoader__.load({
             role: stateBad ? 'alert' : 'status',
             style: { margin: '8px 0 0', color: stateBad ? DANGER : undefined },
           }, state),
+        helpDialog,
       )
     }
 
@@ -1431,6 +1860,11 @@ window.__ModuleLoader__.load({
         const parsed = parseHotkeyDetailed(pending)
         if (parsed.error !== undefined || parsed.binding === null) {
           setSetupNote('无法使用：' + (parsed.error || '请先按一个组合键'))
+          return
+        }
+        const official = checkOfficialBinding(parsed.binding)
+        if (!official.ok) {
+          setSetupNote(official.message)
           return
         }
         setSetupBusy(true)
@@ -1588,7 +2022,7 @@ window.__ModuleLoader__.load({
             position: 'relative',
             width: '420px', maxWidth: 'calc(100vw - 32px)', padding: '20px 22px',
             borderRadius: '12px', fontSize: '13px', lineHeight: 1.7,
-            background: 'var(--dsw-alias-bg-overlay, #1c1c1e)',
+            background: 'var(--dsw-alias-bg-base, #1b1b1b)',
             color: 'var(--dsw-alias-label-primary, #f5f5f5)',
             border: '1px solid ' + DANGER,
             boxShadow: '0 12px 40px rgba(0, 0, 0, 0.35)',
@@ -1945,10 +2379,14 @@ window.__ModuleLoader__.load({
           for (let at = cleanups.length - 1; at >= 0; at -= 1) {
             try { cleanups[at]() } catch (error) { /* continue cleanup */ }
           }
+          cleanupHold()
           cancelAutoSend(false)
           composerSessions.clear()
           activeComposerId = undefined
           recordingHotkey = false
+          triggerMode = 'toggle'
+          holdMinMs = HOLD_MIN_DEFAULT
+          shortcutService = undefined
           clearHint()
           if (monitor === ownMonitor) monitor = undefined
           if (appCtx === ctx) appCtx = undefined
@@ -1982,6 +2420,15 @@ window.__ModuleLoader__.load({
             event.preventDefault()
             event.stopPropagation()
             const session = currentComposer()
+            if (triggerMode === 'hold') {
+              try {
+                beginHold(session, event)
+              } catch (error) {
+                console.warn('[voice-hotkey] 按住说话启动失败：', error)
+                showHint('语音输入启动失败，请使用麦克风按钮重试。', 'status')
+              }
+              return true
+            }
             const starting = Boolean(session && !voiceRow(session.root))
             if (starting) cancelAutoSend(false)
             try {
@@ -2010,7 +2457,17 @@ window.__ModuleLoader__.load({
             noteComposerActivity(event.target)
             if (recordingHotkey || event.repeat) return
             if (binding === null || binding.mouse !== undefined || !matches(event, binding)) return
+            if (holdState) return
             runHotkey(event)
+          }
+          const onKeyUp = (event) => {
+            if (recordingHotkey || !holdState) return
+            const held = holdState
+            const sameKey = held.code !== '' ? event.code === held.code : event.key === held.key
+            if (!sameKey) return
+            event.preventDefault()
+            event.stopPropagation()
+            stopHold(false)
           }
           // 右键作为热键触发后，浏览器/壳还会在同一串点击上派发 contextmenu；
           // 只有真的消费了这次右键才吞掉它，缺依赖或没命中时照常弹菜单。
@@ -2020,7 +2477,23 @@ window.__ModuleLoader__.load({
             if (recordingHotkey) return
             suppressContextMenu = false
             if (binding === null || !matchesMouse(event, binding)) return
+            if (holdState) return
             suppressContextMenu = runHotkey(event) === true && event.button === 2
+          }
+          const onMouseUp = (event) => {
+            if (recordingHotkey || !holdState || holdState.button === undefined) return
+            if (event.button !== holdState.button) return
+            event.preventDefault()
+            event.stopPropagation()
+            stopHold(false)
+          }
+          const onWindowBlur = () => {
+            if (holdState) stopHold(true)
+          }
+          const onVisibilityChange = () => {
+            if (typeof document.visibilityState === 'string' && document.visibilityState === 'hidden' && holdState) {
+              stopHold(true)
+            }
           }
           const onContextMenu = (event) => {
             if (recordingHotkey) {
@@ -2053,17 +2526,25 @@ window.__ModuleLoader__.load({
           }
           window.addEventListener('keydown', onKeyDown, true)
           window.addEventListener('keydown', onEscape, true)
+          window.addEventListener('keyup', onKeyUp, true)
           window.addEventListener('mousedown', onMouseDown, true)
+          window.addEventListener('mouseup', onMouseUp, true)
           window.addEventListener('contextmenu', onContextMenu, true)
           window.addEventListener('focusin', onFocusIn, true)
           window.addEventListener('click', onVoiceActivityClick, true)
+          window.addEventListener('blur', onWindowBlur)
+          document.addEventListener('visibilitychange', onVisibilityChange)
           addCleanup(() => {
             window.removeEventListener('keydown', onKeyDown, true)
             window.removeEventListener('keydown', onEscape, true)
+            window.removeEventListener('keyup', onKeyUp, true)
             window.removeEventListener('mousedown', onMouseDown, true)
+            window.removeEventListener('mouseup', onMouseUp, true)
             window.removeEventListener('contextmenu', onContextMenu, true)
             window.removeEventListener('focusin', onFocusIn, true)
             window.removeEventListener('click', onVoiceActivityClick, true)
+            window.removeEventListener('blur', onWindowBlur)
+            document.removeEventListener('visibilitychange', onVisibilityChange)
           })
 
           const disposeSlots = ctx.inject(['slots'], (slotsCtx) => {
@@ -2095,6 +2576,7 @@ window.__ModuleLoader__.load({
           const disposeConfig = ctx.inject(['configForms'], (configCtx) => {
             const forms = configCtx.configForms
             if (!forms || typeof forms.get !== 'function' || typeof forms.describe !== 'function') return undefined
+            shellConfigForms = forms
             const describe = forms.describe()
             let activeForm
             let unbindForm
@@ -2128,6 +2610,12 @@ window.__ModuleLoader__.load({
               autoSend = nextAutoSend
               autoSendDelaySeconds = clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)
               autoSendBusy = snap && snap.value && snap.value.autoSendBusy === 'enter' ? 'enter' : 'queue'
+              const nextTrigger = snap && snap.value && snap.value.triggerMode === 'hold' ? 'hold' : 'toggle'
+              if (nextTrigger !== triggerMode) {
+                if (holdState) stopHold(true)
+                triggerMode = nextTrigger
+              }
+              holdMinMs = clampHoldMin(snap && snap.value ? snap.value.holdMinMs : HOLD_MIN_DEFAULT)
               const text = resolveRaw(snap && snap.value ? snap.value.hotkey : undefined)
               if (text === '') {
                 binding = null
@@ -2184,18 +2672,20 @@ window.__ModuleLoader__.load({
             }
             sync()
             return () => {
+              if (shellConfigForms === forms) shellConfigForms = undefined
               unbindActive()
               if (unbindDescribe) unbindDescribe()
             }
           })
           addCleanup(() => disposeHandle(disposeConfig))
 
-          // 冲突检测：键位和官方快捷键目录撞车时提前说一声。只读官方服务，
-          // 不注册、不拦截；服务不在（旧壳、未随装的页面）就整段沉默。
-          // 鼠标键和小键盘官方目录管不到，映射不出物理键的也跳过，不编造结论。
+          // 已保存键位的实时冲突提示：只读官方服务，不注册、不自动解绑；
+          // 保存时是否拦截由 checkOfficialBinding() 负责。服务不在（旧壳、
+          // 未随装的页面）就整段沉默；鼠标键和小键盘官方目录管不到，跳过。
           const disposeShortcuts = ctx.inject(['shortcuts'], (scope) => {
             const shortcuts = scope.shortcuts
             if (!shortcuts || typeof shortcuts.describeBinding !== 'function') return undefined
+            shortcutService = shortcuts
             const unsubs = []
             const recompute = () => {
               if (binding === null) { setConflictText(''); return }
@@ -2212,7 +2702,7 @@ window.__ModuleLoader__.load({
               const conflicts = described && Array.isArray(described.conflicts) ? described.conflicts : []
               if (conflicts.length === 0) {
                 setConflictText(issue
-                  ? '当前环境为这个组合保留了专门用途，快捷键可能无法生效。'
+                  ? '当前环境保留了这个组合，快捷键无法使用；请换一个键。'
                   : '')
                 return
               }
@@ -2235,6 +2725,7 @@ window.__ModuleLoader__.load({
             try { unsubs.push(shortcuts.catalog.subscribe(recompute)) } catch (error) { /* 目录不可订阅就算了 */ }
             recompute()
             return () => {
+              if (shortcutService === shortcuts) shortcutService = undefined
               refreshConflicts = () => {}
               for (const off of unsubs) { try { off() } catch (error) { /* already gone */ } }
               setConflictText('')

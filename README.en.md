@@ -9,7 +9,7 @@ English | [中文](README.md)
 
 ## Summary
 
-This package provides an independent trigger for the built-in voice input (dictation). Press once to start recording and press again to stop and transcribe, without using the microphone button beside the composer. The trigger is configurable and accepts keyboard combinations as well as mouse side buttons.
+This package provides an independent trigger for the built-in voice input (dictation), with two modes: Press once to start and again to stop, or hold the trigger and release to finish. The trigger is configurable and accepts keyboard combinations as well as mouse side buttons.
 
 When the voice input plugin is not enabled, this package does not claim the key, and it reports the state in the interface instead of failing silently.
 
@@ -48,9 +48,9 @@ A red icon means either no key is configured or voice input is currently unavail
 
 1. Confirm that both "Voice input" and this package are enabled (see the previous section).
 2. On first activation a setup prompt appears: click the capture field, press the desired combination (mouse side buttons are accepted), then click Save. Choosing Later skips the prompt; the key can be configured on the plugin detail page afterwards.
-3. Use the configured trigger to start and stop recording.
+3. Use the configured trigger according to the selected mode. The Trigger option offers Press once (default) or Hold to talk; in hold mode the key starts recording and releasing it finishes immediately, while a press shorter than Minimum hold time (fixed steps from 200 to 1000 ms) is treated as an accidental touch and cancelled.
 
-The configuration page offers key capture and a manual-input mode, plus Clear, Set as default (used by Restore default), and the auto-send settings. Changes take effect immediately without a restart.
+The configuration page offers key capture and a manual-input mode, plus Clear, Set as default (used by Restore default), the trigger options, and the auto-send settings. Changes take effect immediately without a restart.
 
 ## Key rules
 
@@ -58,23 +58,23 @@ The configuration page offers key capture and a manual-input mode, plus Clear, S
 - **Every key must include `ctrl`, `alt`, or `⌘` (meta).** `Shift` is an additional modifier only: used alone it conflicts with ordinary typing, and unmodified function or symbol keys conflict with editor and browser behavior.
 - Exception: **mouse side buttons (`mouse4` back, `mouse5` forward) may be used alone**; their default behavior is empty. In the desktop shell **the right mouse button (`mouse3`) may also be used alone** — it fires immediately and the context menu is suppressed. The web build still requires a modifier for `mouse3` so the browser keeps its context menu.
 - Available keys: `F1`–`F12`, letters, digits, symbol keys, arrow keys, `Home`/`End`, `PgUp`/`PgDn`, `Ins`/`Del`, `Space`, `Tab`, `Enter`.
-- The numeric keypad uses distinct names: `num1`–`num0`, `num+` `num-` `num*` `num/` `num.`. Main-row digits and keypad digits are independent; the main-row plus key can be written as `ctrl++` or `ctrl+plus`.
-- Mouse buttons: `mouse1`–`mouse5` (1 left, 2 middle, 3 right, 4 back, 5 forward), also written `middle`/`back`/`forward`.
-- On the web, browser-reserved combinations (`Ctrl+W`, `Ctrl+T`, `Ctrl+Tab`, `F5`, `F11`, `F12`, and similar) are rejected because `preventDefault` cannot take effect there. The desktop app is not affected.
-- **The desktop shell checks the official shortcut catalog for conflicts**: if the saved key collides with a built-in DSH command (such as Open settings), the configuration page and the toolbar icon show which command already occupies the combination. This is advisory only — nothing is blocked, and switching keys stays the user's call. Keypad keys and keys the catalog cannot name are not checked; older shells and the web build stay silent.
+- The numeric keypad uses distinct names: `num1`–`num0`, `num+` `num-` `num*` `num/` `num.`, `numenter`, `numequal`, `numcomma`. Main-row digits and keypad digits are independent; the main-row plus key can be written as `ctrl++` or `ctrl+plus`.
+- Mouse buttons: `mouse1`–`mouse5` (1 left, 2 middle, 3 right, 4 back, 5 forward), also written `middle`/`back`/`forward`. Browser back/forward is a browser action that a page cannot reliably cancel; on the web, pair Mouse4/Mouse5 with a modifier or use the desktop app.
+- **Saving checks the official shortcut catalog**: if the combination collides with a built-in DSH command (such as Open settings), or the catalog reports a reserved key, an unsupported browser combination, or a missing modifier, the configuration page explains why and **refuses to save**; the first-run setup prompt enforces the same rule. A complete recorded or manually entered binding is checked immediately: the field turns red and Save/Set as default are disabled. If the catalog service is unavailable, saving is allowed with an explicit "cannot check the official shortcut catalog" notice. Keypad keys and keys the catalog cannot name keep the plugin's minimal local rules.
+- If a saved key later gains an official command, the plugin only warns that the combination is occupied; it does not unbind the key automatically.
 
 Keys do not need to be typed: click the capture field and press the combination. While capturing, `Esc` cancels only the recording and leaves the configuration or setup dialog open.
 
 ## Send after transcription
 
-Disabled by default. When enabled, the draft is sent through the **current session's submit API** after the optional delay. A *send mode* option decides what happens while the agent is busy:
+Disabled by default. When enabled, the draft is sent through the **current session's submit API** after the optional delay. The *busy-send* option decides what happens while the agent is busy:
 
 - **Queue** (default): call the submit API; messages join the queue while the agent is busy.
-- **Steer** (simulated Enter): presses Enter on the editor, the same path a user's Enter takes. For a real steer, also set DSH's own busy-send behaviour to steer; otherwise it degrades to queueing.
+- **Steer**: reads DSH's own busy-send behaviour. When that setting is *queue*, it presses Ctrl+Enter (⌘+Enter on macOS) to reverse it for this send; when it is *steer*, it presses Enter directly. No manual setting change is needed. If the setting cannot be read, auto-send is skipped; if the editor is unavailable, it falls back to the submit API (which may queue).
 
 Send rules:
 
-- The delay is user-defined: `0` sends immediately, with a maximum of 600 seconds.
+- The delay is user-defined: `0` sends immediately, with a maximum of 60 seconds.
 - Press `Esc` during the delay to cancel. Starting another recording, disabling auto-send, or changing sessions also cancels it.
 - Only recordings started by this package's trigger participate; recordings started with the microphone button do not.
 - A send is considered only after the transcribing phase was observed and the draft revision advanced to non-empty content. Further draft or attachment edits during the delay, a disconnected editor, cancellation, or voice-input feedback prevent the send.
@@ -98,11 +98,13 @@ Not installed and not enabled are distinguished: when the plugin is missing, the
 - Auto-send binds only to a session composer slot that provides `useInput` / `inputActions`; it no longer searches for the last editable region on the page. Shell interface changes may make auto-send unavailable.
 - Diagnostic state is written to the window title (`·voice:<state>`); that suffix is overwritten by session navigation and is not a durable status indicator.
 - A disabled plugin runs no code, so "this package is disabled" cannot be reported in the interface; it is visible only in the plugin list.
+- On the web, Mouse4/Mouse5 are handled by the browser as back/forward and a page script cannot reliably cancel them; use the desktop app or add a modifier when a single side-button press is required.
+- Hold-to-talk depends on the voice toolbar rendering its cancel/stop buttons. If the upstream toolbar does not appear, the plugin asks the user to handle it manually and cannot stop a recording that has no button.
 
 ## Compatibility
 
 - DeepSeek Harness `>=0.2.1-rc.1 <0.3.0-0`.
-- Version `0.2.1` was reviewed against the `0.2.3-alpha.2` runtime interfaces and upstream source, and passes the behavior regression harness. Interfaces were statically reviewed against `0.2.1-rc.1` and `0.2.2-rc.1`; real UI interaction still needs verification after installation.
+- Version `0.2.2` was reviewed against the `0.2.3-alpha.2` runtime interfaces and upstream source, and passes the behavior regression harness. Interfaces were statically reviewed against `0.2.1-rc.1` and `0.2.2-rc.1`; real UI interaction still needs verification after installation.
 - `0.2.1-rc.1` lacks `pluginNavigation.openList` (introduced in 0.2.2); on that version Open plugin list does not navigate, and everything else works as documented.
 
 ## License
