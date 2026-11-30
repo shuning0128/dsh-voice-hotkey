@@ -364,11 +364,13 @@ window.__ModuleLoader__.load({
       if (!row) return false
       const phase = row.getAttribute('data-voice-activity')
       if (phase !== 'recording' && phase !== 'requesting') return false
-      // The first button in an active row is cancel/discard; its aria-label is
-      // localized, so try the label table first and that structural fallback second.
-      let cancel = findButton(CANCEL, session.root)
-      if (!cancel && typeof session.root.querySelectorAll === 'function') {
-        const buttons = session.root.querySelectorAll('button')
+      // The first button in the active row is cancel/discard; its aria-label is
+      // localized, so try the label table first and that structural fallback
+      // second. Both lookups stay inside the row: the composer root can hold
+      // unrelated buttons (attachment chips, toolbars) that must not get clicked.
+      let cancel = findButton(CANCEL, row)
+      if (!cancel && typeof row.querySelectorAll === 'function') {
+        const buttons = row.querySelectorAll('button')
         cancel = buttons && buttons.length > 0 ? buttons[0] : undefined
       }
       if (!cancel || buttonDisabled(cancel)) return false
@@ -402,7 +404,7 @@ window.__ModuleLoader__.load({
         return
       }
       if (phase === 'recording') {
-        const stop = findButton(STOP, session.root)
+        const stop = findButton(STOP, row)
         if (stop && !buttonDisabled(stop)) {
           stop.click()
         } else {
@@ -1288,19 +1290,18 @@ window.__ModuleLoader__.load({
       const reset = async () => {
         const parsed = parseHotkeyDetailed(savedDefault)
         const value = parsed.error !== undefined || parsed.binding === null ? '' : savedDefault
-        if (value !== '') {
-          const official = checkOfficialBinding(parsed.binding)
-          if (!official.ok) {
-            setState(official.message)
-            return
-          }
+        // 恢复默认是用户明确的回退动作：默认键位后来撞上官方目录也照常执行，
+        // 只在提示里说明组合可能无效；「保存」「设为默认」仍然拦截。
+        let officialNote = ''
+        if (value !== '' && !checkOfficialBinding(parsed.binding).ok) {
+          officialNote = '（注意：官方快捷键目录显示这个组合当前无法使用；如按键无效，请另选一个键。）'
         }
         setState('保存中…')
         try {
           const ok = await mutate([{ op: 'set', path: ['hotkey'], value }])
           if (ok) setText(value === '' ? '' : friendlyText(value))
           setState(ok
-            ? (value === '' ? '已清空：无默认键位，当前未绑定。' : '已恢复默认键位，立即生效。')
+            ? (value === '' ? '已清空：无默认键位，当前未绑定。' : '已恢复默认键位，立即生效。' + officialNote)
             : '保存失败，请重试。')
         } catch (error) {
           setState('保存失败，请重试。')
@@ -1351,6 +1352,8 @@ window.__ModuleLoader__.load({
       const draftBinding = draftParsed && draftParsed.binding ? draftParsed.binding : null
       const draftOfficial = draftBinding ? checkOfficialBinding(draftBinding) : null
       const restriction = draftOfficial && !draftOfficial.ok ? draftOfficial.message : ''
+      // 键位写法本身解析失败（如只写了 ctrl）时，与官方校验失败同样置灰按钮。
+      const draftInvalid = draftParsed !== undefined && draftParsed.error !== undefined
       const inputProps = {
         value: text,
         readOnly: !manual,
@@ -1681,8 +1684,8 @@ window.__ModuleLoader__.load({
               ? '已切换为手动输入：直接输入键位写法，点「保存」生效。'
               : '已切回录制：点击输入框后按下所需组合。')
           }, 'brand'),
-          button('保存', save, undefined, restriction !== '' || text.trim() === ''),
-          button('设为默认', setAsDefault, undefined, restriction !== ''), button('恢复默认', reset), button('清空', clear),
+          button('保存', save, undefined, restriction !== '' || text.trim() === '' || draftInvalid),
+          button('设为默认', setAsDefault, undefined, restriction !== '' || draftInvalid), button('恢复默认', reset), button('清空', clear),
           React.createElement('span', {
             style: {
               marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '6px',
@@ -2461,9 +2464,14 @@ window.__ModuleLoader__.load({
             runHotkey(event)
           }
           const onKeyUp = (event) => {
-            if (recordingHotkey || !holdState) return
+            // 松开不检查 recordingHotkey：按住期间进配置页录制，松手也要能停止录音。
+            if (!holdState) return
             const held = holdState
-            const sameKey = held.code !== '' ? event.code === held.code : event.key === held.key
+            // 无 event.code 的环境（旧内核、桩）先松 Shift 时 keyup 会报小写
+            //（'p' 对按下的 'P'），按不区分大小写兜底，避免挂到 120 秒上限。
+            const sameKey = held.code !== ''
+              ? event.code === held.code
+              : typeof event.key === 'string' && event.key.toLowerCase() === held.key.toLowerCase()
             if (!sameKey) return
             event.preventDefault()
             event.stopPropagation()
@@ -2481,7 +2489,8 @@ window.__ModuleLoader__.load({
             suppressContextMenu = runHotkey(event) === true && event.button === 2
           }
           const onMouseUp = (event) => {
-            if (recordingHotkey || !holdState || holdState.button === undefined) return
+            // 松开不检查 recordingHotkey，理由同 onKeyUp。
+            if (!holdState || holdState.button === undefined) return
             if (event.button !== holdState.button) return
             event.preventDefault()
             event.stopPropagation()

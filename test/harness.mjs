@@ -291,10 +291,21 @@ const textOf = (node) => {
 
 // Mount the real composer slot with the session facade used by DSH. The small
 // DOM below models only the upstream voice row and the session-owned editor.
-function mountComposer({ made, applied, getPhase, setPhase, input, onSubmit, sessionId = 'session-1' }) {
+function mountComposer({ made, applied, getPhase, setPhase, input, onSubmit, sessionId = 'session-1', decoy = false }) {
   const clicks = []
   const submitted = []
   const enterEvents = []
+  // decoy 模式：root 里排一个无关按钮（模拟附件移除），语音行里只放一个
+  // 不在标签表里的按钮（'Discard recording' 不匹配 CANCEL 全词正则），
+  // 用来逼出 cancelHoldTake 的“结构回退”路径，验证它不会点到行外按钮。
+  const discard = {
+    getAttribute: (name) => name === 'aria-label' ? 'Discard recording' : null,
+    click: () => { clicks.push('cancel'); setPhase(null) },
+  }
+  const decoyBtn = {
+    getAttribute: (name) => name === 'aria-label' ? '移除附件' : null,
+    click: () => { clicks.push('decoy') },
+  }
   const editor = {
     isConnected: true,
     contains: (target) => target === editor,
@@ -302,7 +313,13 @@ function mountComposer({ made, applied, getPhase, setPhase, input, onSubmit, ses
     focus: () => {},
     dispatchEvent: (event) => { enterEvents.push(event) },
   }
-  const row = { getAttribute: (name) => name === 'data-voice-activity' ? getPhase() : null }
+  const rowButtons = () => (getPhase() === null ? [start] : [start, stop, cancel])
+  const row = {
+    getAttribute: (name) => name === 'data-voice-activity' ? getPhase() : null,
+    querySelectorAll: (selector) => (selector === 'button[aria-label]' || selector === 'button')
+      ? (decoy ? [discard] : rowButtons())
+      : [],
+  }
   const start = {
     getAttribute: (name) => name === 'aria-label' ? '开始录音' : null,
     click: () => { clicks.push('start'); setPhase('recording') },
@@ -323,7 +340,10 @@ function mountComposer({ made, applied, getPhase, setPhase, input, onSubmit, ses
       return null
     },
     querySelectorAll: (selector) => {
-      if (selector === 'button[aria-label]') return getPhase() === null ? [start] : [start, stop, cancel]
+      if (selector === 'button[aria-label]') {
+        if (decoy) return [decoyBtn, ...(getPhase() === null ? [start] : [discard])]
+        return getPhase() === null ? [start] : [start, stop, cancel]
+      }
       if (selector === '[data-composer-input][contenteditable="true"]') return editor.isConnected ? [editor] : []
       return []
     },
@@ -703,6 +723,9 @@ for (const scenario of [
   { hotkey: 'ctrl+numequal', press: { key: '=', code: 'Equal', ctrlKey: true }, expect: false, name: 'main-row equals does not fire numpad equals' },
   { hotkey: 'ctrl+1', press: { key: '1', code: 'Numpad1', ctrlKey: true }, expect: false, name: 'numpad 1 does not fire a main-row binding' },
   { hotkey: 'ctrl+num+', press: { key: '+', code: 'NumpadAdd', ctrlKey: true }, expect: true, name: 'ctrl+num+ works', label: 'Ctrl+Num+' },
+  { hotkey: 'ctrl+numcomma', press: { key: ',', code: 'NumpadComma', ctrlKey: true }, expect: true, name: 'ctrl+numpad comma works', label: 'Ctrl+Num,' },
+  { hotkey: 'ctrl+numcomma', press: { key: ',', code: 'Comma', ctrlKey: true }, expect: false, name: 'main-row comma does not fire numpad comma' },
+  { hotkey: 'ctrl+,', press: { key: ',', code: 'NumpadComma', ctrlKey: true }, expect: false, name: 'numpad comma does not fire main-row comma' },
 ]) {
   const state = { available: true, configForms: makeForms(scenario.hotkey) }
   const { doc, win, keydown } = makeDom()
@@ -1826,7 +1849,7 @@ check('display uses friendly names', (() => {
 }
 
 // ---- Case 23: 按住说话（松开结束、短按取消、失焦兜底） -----------------------
-async function makeHoldCase({ hotkey = 'ctrl+F8', holdMinMs = 200 } = {}) {
+async function makeHoldCase({ hotkey = 'ctrl+F8', holdMinMs = 200, decoy = false } = {}) {
   const { doc, win, keydown, keyup, blur } = makeDom()
   const made = makeReact()
   let phase = null
@@ -1841,6 +1864,7 @@ async function makeHoldCase({ hotkey = 'ctrl+F8', holdMinMs = 200 } = {}) {
     made, applied, input,
     getPhase: () => phase,
     setPhase: (next) => { phase = next },
+    decoy,
   })
   await flush()
   return { doc, win, keydown, keyup, blur, composer, getPhase: () => phase, setPhase: (next) => { phase = next } }
@@ -1881,6 +1905,35 @@ async function makeHoldCase({ hotkey = 'ctrl+F8', holdMinMs = 200 } = {}) {
   const numpad = await makeHoldCase({ hotkey: 'ctrl+numenter' })
   check('numpad Enter is a distinct recorded binding', numpad.win.__voiceHotkey.hotkey === 'Ctrl+NumEnter',
     String(numpad.win.__voiceHotkey.hotkey))
+  pressKey(numpad.keydown, { key: 'Enter', code: 'NumpadEnter', ctrlKey: true })
+  await wait(250)
+  releaseKey(numpad.keyup, { key: 'Enter', code: 'NumpadEnter', ctrlKey: true })
+  check('numpad Enter holds and releases into stop',
+    numpad.composer.clicks.includes('stop') && !numpad.composer.clicks.includes('cancel'),
+    JSON.stringify(numpad.composer.clicks))
+
+  const mainRow = await makeHoldCase({ hotkey: 'ctrl+numenter' })
+  pressKey(mainRow.keydown, { key: 'Enter', code: 'Enter', ctrlKey: true })
+  check('main-row Enter does not start a numpad hold', mainRow.getPhase() === null,
+    JSON.stringify(mainRow.composer.clicks))
+
+  const mistarget = await makeHoldCase({ decoy: true })
+  pressKey(mistarget.keydown, { key: 'F8', ctrlKey: true })
+  releaseKey(mistarget.keyup, { key: 'F8', ctrlKey: true })
+  await wait(40)
+  check('a short hold clicks the voice-row button, never an unrelated composer button',
+    mistarget.composer.clicks.includes('cancel') && !mistarget.composer.clicks.includes('decoy'),
+    JSON.stringify(mistarget.composer.clicks))
+
+  const shifted = await makeHoldCase({ hotkey: 'ctrl+shift+p' })
+  pressKey(shifted.keydown, { key: 'P', shiftKey: true, ctrlKey: true, code: undefined })
+  check('a shifted key starts a hold', shifted.getPhase() === 'recording',
+    JSON.stringify(shifted.composer.clicks))
+  releaseKey(shifted.keyup, { key: 'p', code: undefined })
+  await wait(40)
+  check('releasing Shift first still ends the hold (key fallback is case-insensitive)',
+    shifted.getPhase() === null && shifted.composer.clicks.includes('cancel'),
+    JSON.stringify(shifted.composer.clicks))
 }
 
 console.log(process.exitCode ? 'FAILURES' : 'ALL PASS (cases 1-23)')
