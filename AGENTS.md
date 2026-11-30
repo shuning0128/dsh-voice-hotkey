@@ -16,7 +16,7 @@
 ## 跑测试
 
 ```bash
-npm test          # 14 组行为用例
+npm test          # 23 组行为用例
 npm run check     # node --check 两个入口
 ```
 
@@ -37,4 +37,4 @@ npm run check     # node --check 两个入口
 - `bundle.installed === false` 不代表没装（随包附带但被用户关掉的组合包也会这样）；判断缺失只看 `availability === 'missing'`。
 - `conversation.input.activity` 是 single 槽且已被语音麦克风占用，加不进去；提示挂 `conversation.composer.dock`，图标挂 `conversation.input.right`。
 - 插件详情页文档在 DSH 启动时读取并缓存，改 README 要重启才生效；`meta.detail` 优先于 `README.md`。
-- 自动发送靠观察 `[data-voice-activity]` 行消失推断识别结束（上游无事件可用）。0.2.1 起默认走会话官方提交接口（排队语义）；`autoSendBusy='enter'` 时改为合成 Enter（与用户按回车同路，繁忙行为跟随 DSH 设置「繁忙时的发送行为」）；编辑器不在时退回提交接口。
+- 自动发送靠观察 `[data-voice-activity]` 行消失推断识别结束（上游无事件可用）。0.2.1 起默认走会话官方提交接口（排队语义）；`autoSendBusy='enter'` 时读壳设置 `ui-conversation.busyEnter` 自适应合成：`queue`→Ctrl/⌘+Enter（修饰键按平台只设一个，`ctrlKey+metaKey` 同按会被 keymap 当 AltGraph 吞掉），`steer`→普通 Enter；读不到设置时不发送；编辑器不在时退回提交接口。
