@@ -34,7 +34,19 @@ export const Config = z
     holdMinMs: z
       .number()
       .default(200)
-      .description('按住说话的最短按住时长，单位毫秒，固定档位 200/300/400/500/600/800/1000：短于该时长视为误触，取消本次录音且不插入、不发送。'),
+      .description('按住说话的最短按住时长，单位毫秒，预设 200/300/400/500/600/800/1000，也可点「手动设置」填 100–2000：短于该时长视为误触，取消本次录音且不插入、不发送。'),
+    silenceAutoStop: z
+      .boolean()
+      .default(false)
+      .description(
+        '静音自动停止（默认关闭）。开启后，「按一次切换」模式下由触发键发起的录音会另开一路麦克风做能量分析：'
+        + '检测到开口说话后，连续安静达到设定时长就自动停止并识别，不必再按一次；一直不出声不会自动停。'
+        + '按住说话与用鼠标点麦克风开始的录音不受影响；分析用的音频不接扬声器。',
+      ),
+    silenceMs: z
+      .number()
+      .default(2000)
+      .description('静音自动停止的判定时长，单位毫秒，默认 2000。配置页按秒显示：预设 1/1.5/2/3/4/5 秒，也可选「手动输入」填 1–30 秒（保留一位小数）。'),
     autoSend: z
       .boolean()
       .default(false)
@@ -44,7 +56,7 @@ export const Config = z
     autoSendDelay: z
       .number()
       .default(0)
-      .description('自动发送延时，单位秒：0 表示立即发送，上限 60。延时期间按 Esc 可取消本次发送。'),
+      .description('自动发送延时，单位秒：0 表示立即发送，上限 120。配置页预设「立即」与 1/3/5/7/10 秒，也可点「手动设置」填 0–120 秒。延时期间按 Esc 可取消本次发送。'),
     autoSendBusy: z
       .union(['queue', 'enter'])
       .default('queue')

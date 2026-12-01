@@ -1,5 +1,5 @@
 ---
-description: "A dedicated keyboard/mouse trigger for DeepSeek Harness voice input, with an optional send-after-transcription step."
+description: "A dedicated keyboard/mouse trigger for DeepSeek Harness voice input, with optional silence auto-stop, pre-recording composer focus, and send-after-transcription."
 kind: "package-bundle"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.md)
 
 ## Summary
 
-This package provides an independent trigger for the built-in voice input (dictation), with two modes: Press once to start and again to stop, or hold the trigger and release to finish. The trigger is configurable and accepts keyboard combinations as well as mouse side buttons.
+This package provides an independent trigger for the built-in voice input (dictation), with two modes: Press once to start and again to stop, or hold the trigger and release to finish. The trigger is configurable and accepts keyboard combinations as well as mouse side buttons. Before recording starts, focus is returned to the composer with the caret at the end when needed; Press-once mode can also stop automatically after the configured period of silence once speech has started.
 
 When the voice input plugin is not enabled, this package does not claim the key, and it reports the state in the interface instead of failing silently.
 
@@ -18,6 +18,7 @@ When the voice input plugin is not enabled, this package does not claim the key,
 - [Install](#install)
 - [Usage](#usage)
 - [Key rules](#key-rules)
+- [Silence auto-stop (Press-once mode only)](#silence-auto-stop-press-once-mode-only)
 - [Send after transcription](#send-after-transcription)
 - [When the voice plugin is unavailable](#when-the-voice-plugin-is-unavailable)
 - [Known limitations](#known-limitations)
@@ -48,9 +49,9 @@ A red icon means either no key is configured or voice input is currently unavail
 
 1. Confirm that both "Voice input" and this package are enabled (see the previous section).
 2. On first activation a setup prompt appears: click the capture field, press the desired combination (mouse side buttons are accepted), then click Save. Choosing Later skips the prompt; the key can be configured on the plugin detail page afterwards.
-3. Use the configured trigger according to the selected mode. The Trigger option offers Press once (default) or Hold to talk; in hold mode the key starts recording and releasing it finishes immediately, while a press shorter than Minimum hold time (fixed steps from 200 to 1000 ms) is treated as an accidental touch and cancelled.
+3. Use the configured trigger according to the selected mode. The Trigger option offers Press once (default) or Hold to talk; in hold mode the key starts recording and releasing it finishes immediately, while a press shorter than Minimum hold time (presets from 200 to 1000 ms; Manual settings accepts 100–2000 ms) is treated as an accidental touch and cancelled.
 
-The configuration page offers key capture and a manual-input mode, plus Clear, Set as default (used by Restore default), the trigger options, and the auto-send settings. Changes take effect immediately without a restart.
+The configuration page offers key capture and a manual-input mode, plus Clear, Set as default (used by Restore default), the trigger options, silence auto-stop, and the auto-send settings. Changes take effect immediately without a restart.
 
 ## Key rules
 
@@ -65,6 +66,18 @@ The configuration page offers key capture and a manual-input mode, plus Clear, S
 
 Keys do not need to be typed: click the capture field and press the combination. While capturing, `Esc` cancels only the recording and leaves the configuration or setup dialog open.
 
+## Silence auto-stop (Press-once mode only)
+
+Disabled by default. **It only works in Press-once mode**; with Hold-to-talk selected, the setting is greyed out on the configuration page and has no effect. When enabled, a recording started by the trigger in Press-once mode is stopped and transcribed automatically after speech has been detected and the configured period of continuous silence has elapsed:
+
+- **Speech must start first**: only silence after speech has been detected counts, so staying silent never stops the recording on its own.
+- Silence period: the drop-down offers 1, 1.5, 2, 3, 4, and 5 seconds, default 2 seconds; click Manual settings on the row for any value from 1 to 30 seconds (one decimal place).
+- Hold-to-talk does not use it: releasing the key already stops recording. Recordings started with the microphone button are also left alone.
+- Analysis opens a separate microphone stream and is never routed to speakers; it does not change the official recording's echo cancellation. If the microphone is denied or analysis cannot start, the plugin gives up silently and recording continues.
+- This is a lightweight volume-based check, not a speech model. Sustained loud background noise may be mistaken for speech; disable it in noisy environments.
+
+Before recording starts, the plugin also returns focus to the composer and places the caret at the end when focus is elsewhere. If the composer already has focus, the caret and selection are left untouched, so the official transcription has a defined insertion point.
+
 ## Send after transcription
 
 Disabled by default. When enabled, the draft is sent through the **current session's submit API** after the optional delay. The *busy-send* option decides what happens while the agent is busy:
@@ -74,7 +87,7 @@ Disabled by default. When enabled, the draft is sent through the **current sessi
 
 Send rules:
 
-- The delay is user-defined: `0` sends immediately, with a maximum of 60 seconds.
+- Delay presets: Immediately, 1, 3, 5, 7, or 10 seconds; click Manual settings for any value from 0 to 120 seconds (`0` sends immediately).
 - Press `Esc` during the delay to cancel. Starting another recording, disabling auto-send, or changing sessions also cancels it.
 - Only recordings started by this package's trigger participate; recordings started with the microphone button do not.
 - A send is considered only after the transcribing phase was observed and the draft revision advanced to non-empty content. Further draft or attachment edits during the delay, a disconnected editor, cancellation, or voice-input feedback prevent the send.
@@ -100,6 +113,7 @@ Not installed and not enabled are distinguished: when the plugin is missing, the
 - A disabled plugin runs no code, so "this package is disabled" cannot be reported in the interface; it is visible only in the plugin list.
 - On the web, Mouse4/Mouse5 are handled by the browser as back/forward and a page script cannot reliably cancel them; use the desktop app or add a modifier when a single side-button press is required.
 - Hold-to-talk depends on the voice toolbar rendering its cancel/stop buttons. If the upstream toolbar does not appear, the plugin asks the user to handle it manually and cannot stop a recording that has no button.
+- Silence auto-stop uses an energy check, so sustained loud background noise may be mistaken for speech. Pre-recording focus and silence auto-stop are covered by behavior tests but have not been fully verified in the real UI or across audio devices.
 
 ## Compatibility
 
