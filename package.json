@@ -1,6 +1,6 @@
 {
   "name": "@shuning0128/dsh-voice-hotkey",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "给 DeepSeek Harness 的语音输入加一个可配置的键盘或鼠标开关：按一次切换或按住说话，可选静音自动停止、开录前自动聚焦与识别完自动发送。",
   "repository": {
     "type": "git",
