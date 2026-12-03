@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Voice input hotkey",
+    "description": "Trigger \"Voice input\" from the keyboard or a mouse button: press once to start recording, press again to stop and transcribe. Optional silence auto-stop and focus before recording (requires \"Voice input\" enabled). Change the key on the plugin detail page."
+  }
+}

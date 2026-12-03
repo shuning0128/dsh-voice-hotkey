@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Read aloud hotkey",
+    "description": "A separate key for read aloud: press once to hear the latest finished reply in this session, press again to stop. Reading itself comes from the official \"Read aloud\" bundle, so enable it first. The key cannot match the voice input key; change it on the plugin detail page."
+  }
+}

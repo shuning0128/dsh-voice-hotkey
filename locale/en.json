@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Voice input hotkey",
-    "description": "Trigger voice input from the keyboard or mouse: press once to start recording, press again to stop and transcribe; optional silence auto-stop and pre-recording composer focus (requires the \"Voice input\" plugin). The key can be changed on the plugin detail page.",
+    "title": "Voice input and read aloud hotkeys",
+    "description": "One bundle with two components: the voice input hotkey triggers dictation from the keyboard or a mouse button (optional silence auto-stop, focus before recording, auto-send after transcription) and requires \"Voice input\" enabled; the read aloud hotkey gives reading its own key and requires the official \"Read aloud\" bundle enabled. The two components are separate and can be disabled independently.",
     "detail": "README.en.md"
   }
 }

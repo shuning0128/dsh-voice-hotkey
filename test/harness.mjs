@@ -7,8 +7,14 @@ import fs from 'node:fs'
 // 一个 hook 也照跑不误 —— 这里补上，任何变化都记进 HOOK_VIOLATIONS 供用例断言。
 const HOOK_VIOLATIONS = []
 
-const file = new URL('../client.js', import.meta.url)
-const source = fs.readFileSync(file, 'utf8')
+// 两个浏览器半各住在一个包里：听写包（带配置页与面板）与朗读包（带朗读键位与引擎）。
+const VOICE_FILE = new URL('../packages/voice/client.js', import.meta.url)
+const READ_ALOUD_FILE = new URL('../packages/read-aloud/client.js', import.meta.url)
+const VOICE_SOURCE = fs.readFileSync(VOICE_FILE, 'utf8')
+const READ_ALOUD_SOURCE = fs.readFileSync(READ_ALOUD_FILE, 'utf8')
+// 浏览器半注册到加载器时用的 id。宿主按它索引模块，必须等于承载它的那个包的包名，
+// 否则整个浏览器半不会被组合——症状是配置卡与所有槽位消失。
+let clientRegistrationIds = []
 
 /**
  * 最小 hooks 运行时：状态单元在同一个组件实例的多次渲染之间保留，effect 在排下
@@ -96,6 +102,18 @@ function makeReact() {
   return { React, render }
 }
 
+function rowConfigEntry(list, rowId) {
+  const wanted = '@shuning0128/dsh-voice-hotkey#' + rowId
+  return (list || []).find((slot) => slot.key === 'plugins.row.config'
+    && slot.registration && slot.registration.registration
+    && slot.registration.registration.key === wanted)
+}
+
+function rowConfigComponent(list, rowId) {
+  const entry = rowConfigEntry(list, rowId)
+  return entry === undefined ? undefined : entry.registration.component
+}
+
 function makeDom() {
   const keydown = []
   const keyup = []
@@ -105,8 +123,9 @@ function makeDom() {
   const focusin = []
   const contextmenu = []
   const blur = []
+  const focus = []
   const documentListeners = []
-  const listeners = { keydown, keyup, mousedown, mouseup, click, focusin, contextmenu, blur }
+  const listeners = { keydown, keyup, mousedown, mouseup, click, focusin, contextmenu, blur, focus }
   const doc = {
     title: 'DSH',
     addEventListener: (type, fn) => { if (type === 'visibilitychange') documentListeners.push(fn) },
@@ -133,27 +152,53 @@ function makeDom() {
       if (at >= 0) list.splice(at, 1)
     },
     getSelection: () => selection,
-    navigator: { clipboard: { writeText: async (text) => { clipboard.push(text) } } },
+    // 模块级 IS_MAC 读的是 navigator.platform：给它一个固定平台，
+    // 键位标签的断言才不会因为开发者本机是 macOS 而变红。
+    navigator: { platform: 'Win32', userAgent: 'harness', clipboard: { writeText: async (text) => { clipboard.push(text) } } },
   }
-  return { doc, win, keydown, keyup, mousedown, mouseup, click, focusin, contextmenu, blur, documentListeners, clipboard, ranges }
+  return { doc, win, keydown, keyup, mousedown, mouseup, click, focusin, contextmenu, blur, focus, documentListeners, clipboard, ranges }
 }
 
-function load({ React, doc, win }) {
+function loadHalf(source, { React, doc, win }) {
   let plugin
-  globalThis.window = win
-  globalThis.document = doc
-  win.__ModuleLoader__ = { load: ({ factory }) => { plugin = factory((name) => {
+  let id
+  // 加载器按注册 id 索引浏览器半：宿主会检查「这个包里声明的 dsh.client 有没有
+  // 用同一个 id 注册」，所以这里把 id 记下来，Case 36 拿它跟包名对一遍。
+  win.__ModuleLoader__ = { load: (record) => { id = record.id; plugin = record.factory((name) => {
     if (name === 'react') return React
     throw new Error('not shared: ' + name)
   }) } }
-  // 测试可注入的宽限期覆盖：语音依赖探测正式环境等 3 秒，测试缩短到 100ms。
-  win.__voiceHotkeyTestOverrides = { graceMs: 100 }
   // eslint-disable-next-line no-new-func
-  new Function('window', 'document', source)(win, doc)
-  return plugin
+  new Function('window', 'document', 'navigator', source)(win, doc, win.navigator)
+  return { plugin, id }
+}
+
+function load({ React, doc, win }) {
+  globalThis.window = win
+  globalThis.document = doc
+  // 测试可注入的宽限期覆盖：语音依赖探测正式环境等 3 秒，测试缩短到 100ms。
+  win.__voiceHotkeyTestOverrides = { graceMs: 100, selfCheckMs: 120 }
+  const voice = loadHalf(VOICE_SOURCE, { React, doc, win })
+  const readAloud = loadHalf(READ_ALOUD_SOURCE, { React, doc, win })
+  clientRegistrationIds = [voice.id, readAloud.id]
+  // 两个半由各自的包里 dsh.client 声明，宿主会分别 apply 一次；这里合成一个入口，
+  // 让既有用例照旧只调 plugin.apply(ctx)。
+  return {
+    ...voice.plugin,
+    apply: (ctx) => {
+      const cleanupVoice = voice.plugin.apply(ctx)
+      const cleanupReadAloud = readAloud.plugin.apply(ctx)
+      return () => {
+        if (typeof cleanupReadAloud === 'function') cleanupReadAloud()
+        if (typeof cleanupVoice === 'function') cleanupVoice()
+      }
+    },
+  }
 }
 
 function makeForms(hotkey = 'ctrl+F8', overrides = {}) {
+  // 两个组件各有一份配置：听写 8 个字段、朗读 2 个字段，命名空间互不相干。
+  const { readAloudHotkey = '', defaultReadAloudHotkey = '', ...rest } = overrides
   const value = {
     hotkey,
     defaultHotkey: '',
@@ -162,19 +207,37 @@ function makeForms(hotkey = 'ctrl+F8', overrides = {}) {
     autoSendBusy: 'queue',
     triggerMode: 'toggle',
     holdMinMs: 200,
-    ...overrides,
+    silenceAutoStop: false,
+    silenceMs: 2000,
+    ...rest,
   }
-  const form = {
-    getSnapshot: () => ({ value, revision: 1 }),
-    mutate: async () => true,
-    subscribe: () => () => {},
+  const readAloudValue = { hotkey: readAloudHotkey, defaultHotkey: defaultReadAloudHotkey }
+  const formOf = (initial) => {
+    const state = { ...initial }
+    return {
+      getSnapshot: () => ({ value: { ...state }, revision: 1 }),
+      mutate: async (ops) => {
+        for (const op of ops || []) state[op.path[0]] = op.value
+        return true
+      },
+      subscribe: () => () => {},
+    }
   }
+  const form = formOf(value)
+  const readAloudForm = formOf(readAloudValue)
   return {
-    get: () => form,
+    get: (ns) => (ns === 'include:voice-read-aloud' ? readAloudForm : form),
     describe: () => ({
       subscribe: () => () => {},
       ensure: async () => {},
-      getSnapshot: () => ({ view: { namespaces: [{ ns: 'include:voice-hotkey', value }] } }),
+      getSnapshot: () => ({
+        view: {
+          namespaces: [
+            { ns: 'include:voice-hotkey', value: { ...value } },
+            { ns: 'include:voice-read-aloud', value: { ...readAloudValue } },
+          ],
+        },
+      }),
     }),
   }
 }
@@ -190,8 +253,13 @@ function makeCtx(state) {
     ctx: {
       get: (name) => {
         if (name === 'remote.speech') return state.available ? { ok: true } : undefined
+        // 朗读依赖：官方 read-aloud 包挂的服务；检测层可选读判定，
+        // 通路用例直接把假服务对象放进来（引擎拿它当 remote.readAloud 用）。
+        if (name === 'remote.readAloud') return state.readAloud || undefined
         if (name === 'remote.pluginManager') return state.remote && state.remote.pluginManager
         if (name === 'pluginNavigation') return state.navigation
+        // 播放列表读数走客户端会话服务；未给桩时按“没有这个服务”降级。
+        if (name === 'sessions') return state.sessions
         if (name === 'remote') return state.remote
         return undefined
       },
@@ -211,6 +279,9 @@ function makeCtx(state) {
         // 这里只跑 ['slots'] 与 ['configForms'] 两个注入；给 slots 一个记录器，
         // 方便检查注册结果。
         if (deps.includes('slots')) {
+          // 自检用例要能模拟「座位服务根本不在」与「在但形状不对」两种页面。
+          if (state.slotsService === false) return undefined
+          if (state.slotsService === 'broken') return cb({ slots: {} })
           const sctx = { slots: {
             inject: (key, fn) => {
               const entry = { key }
@@ -254,6 +325,10 @@ function fireBlur(blur) {
   for (const fn of blur) fn()
 }
 
+function fireFocus(focus) {
+  for (const fn of focus) fn()
+}
+
 function fireVisibility(documentListeners, state) {
   globalThis.document.visibilityState = state
   for (const fn of documentListeners) fn()
@@ -289,6 +364,34 @@ function releaseKey(keyup, event) {
   }
   for (const fn of keyup) fn({ preventDefault: () => { prevented = true }, stopPropagation: () => {}, ...full })
   return prevented
+}
+
+// 朗读通路测试共用：一段 1600 个 s16 样本（0.1s @16kHz）的静音帧，与一个
+// currentTime 随真实时间前进的假 AudioContext（有 createBuffer/BufferSource）。
+const READ_ALOUD_TEST_PCM = Buffer.from(new Uint8Array(3200)).toString('base64')
+function makeFakeReadAloudAudio() {
+  const started = []
+  const stopped = []
+  const closes = []
+  const t0 = Date.now()
+  const context = {
+    state: 'running',
+    destination: {},
+    get currentTime() { return (Date.now() - t0) / 1000 },
+    resume: async () => {},
+    close: async () => { closes.push('close') },
+    createBuffer: (channels, length, sampleRate) => ({
+      length, sampleRate, duration: length / sampleRate, getChannelData: () => new Float32Array(length),
+    }),
+    createBufferSource: () => ({
+      buffer: undefined,
+      connect: () => {},
+      start: (at) => { started.push(at) },
+      stop: () => { stopped.push('stop') },
+      addEventListener: () => {},
+    }),
+  }
+  return { context, started, stopped, closes }
 }
 
 function check(name, condition, detail) {
@@ -330,6 +433,11 @@ const textOf = (node) => {
   if (!node || typeof node !== 'object') return ''
   return (node.children || []).map(textOf).join('')
 }
+
+// 会话工具条上的键位徽标：外面套了一层 span（旁边还有「列表」按钮），
+// 键位相关的断言都从里面那颗键盘按钮取属性。
+const keyButtonOf = (tree) => findNode(tree, (node) => node && node.type === 'button'
+  && String((node.props && node.props['aria-label']) || '').startsWith('语音快捷键'))
 
 // 用 DSH 的 session 面挂载真实的输入框槽位。下面这小段 DOM 只模拟上游语音
 // 条目和会话自带的编辑器。
@@ -401,7 +509,7 @@ function mountComposer({ made, applied, getPhase, setPhase, input, onSubmit, ses
     useInput: (selector) => selector(input),
     inputActions: { submit: () => { submitted.push(input.draft); if (onSubmit) onSubmit() } },
   })
-  tree.props.ref.current = anchor
+  keyButtonOf(tree).props.ref.current = anchor
   return { clicks, focusCalls, order, submitted, enterEvents, editor, root, row, start, stop, cancel, anchor }
 }
 
@@ -423,18 +531,21 @@ const OURS = '@shuning0128/dsh-voice-hotkey'
   check('apply() with dependency does not throw',
     win.__voiceHotkey && win.__voiceHotkey.mode === 'default',
     win.__voiceHotkey && win.__voiceHotkey.mode)
-  check('five slots registered', slots.length === 5, 'slots=' + slots.map((s) => s.key).join(','))
+  // 7 个座位：语音半 5 个（配置卡、激活提示、详情页角标、输入区徽标、输入框提示），
+  // 朗读半 2 个（详情页角标、朗读目标探针）。
+  check('ten slots registered', slots.length === 10, 'slots=' + slots.map((s) => s.key).join(','))
   const prevented = pressKey(keydown, { key: 'F8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
   check('ctrl+F8 consumed while the dictation UI is present', prevented === true)
   check('title marker carries no -nodep suffix', doc.title.includes('·voice:') && !doc.title.includes('-nodep'), doc.title)
   check('window.__voiceHotkey.dependency is true', win.__voiceHotkey && win.__voiceHotkey.dependency === true, JSON.stringify(win.__voiceHotkey && win.__voiceHotkey.dependency))
-  check('service listener registered', serviceEvents.length === 1)
+  check('each half subscribes to the service event once', serviceEvents.length === 2, String(serviceEvents.length))
   const badgeEntry = slots.find((s) => s.id === 'voice-hotkey-badge')
   const readyBadge = badgeEntry === undefined ? null : made.render(badgeEntry.registration.component, {})
   check('keyed composer badge opens this plugin page when dictation is fine', (() => {
     const opened = []
     state.navigation = { openBundle: (name) => opened.push(name), openList: () => opened.push('list') }
-    if (readyBadge && readyBadge.props && typeof readyBadge.props.onClick === 'function') readyBadge.props.onClick()
+    const keyButton = keyButtonOf(readyBadge)
+    if (keyButton && typeof keyButton.props.onClick === 'function') keyButton.props.onClick()
     return JSON.stringify(opened) === JSON.stringify([OURS])
   })())
 }
@@ -624,14 +735,15 @@ async function hintTree(bundleRow, click) {
   const badgeEntry = slots.find((s) => s.id === 'voice-hotkey-badge')
   check('composer badge registered', badgeEntry !== undefined)
   const badgeTree = badgeEntry === undefined ? null : render(badgeEntry.registration.component, {})
-  const badgeProps = badgeTree === null || badgeTree === undefined ? {} : badgeTree.props
+  const badgeButton = keyButtonOf(badgeTree)
+  const badgeProps = badgeButton === undefined ? {} : badgeButton.props
   check('composer badge is an icon button that names the key',
-    badgeTree !== null && badgeTree.type === 'button' && String(badgeProps['aria-label']).includes('Ctrl+F8'),
+    badgeButton !== undefined && String(badgeProps['aria-label']).includes('Ctrl+F8'),
     String(badgeProps['aria-label']))
   check('composer badge shows no bare key text', textOf(badgeTree) === '', textOf(badgeTree))
   check('composer badge asks for the plugin while it is missing',
-    badgeTree !== null && badgeTree.props && badgeTree.props.title.includes('快捷键暂不可用'),
-    badgeTree && badgeTree.props && badgeTree.props.title)
+    badgeButton !== undefined && String(badgeProps.title).includes('快捷键暂不可用'),
+    String(badgeProps.title))
   check('red composer badge opens the voice plugin page instead', (() => {
     const opened = []
     state.navigation = { openBundle: (name) => opened.push(name), openList: () => opened.push('list') }
@@ -738,8 +850,18 @@ for (const scenario of [
   { hotkey: '/', press: { key: '/' }, expect: null, name: 'bare symbol is rejected' },
   { hotkey: 'shift+/', press: { key: '?', shiftKey: true }, expect: null, name: 'shift-only symbol is rejected' },
   { hotkey: 'ctrl+/', press: { key: '/', ctrlKey: true }, expect: true, name: 'ctrl+symbol works' },
-  { hotkey: 'ctrl++', press: { key: '+', code: 'Equal', ctrlKey: true }, expect: true, name: 'ctrl++ addresses the main-row plus' },
-  { hotkey: 'ctrl+plus', press: { key: '+', code: 'Equal', ctrlKey: true }, expect: true, name: 'ctrl+plus is an alias for the main-row plus' },
+  // 主键区的「+」本身就是 Shift 后的字符：真实事件一定带 shiftKey，
+  // 所以写法里没写 shift 时也要按「基础键 + shift」解析，否则永远不触发。
+  { hotkey: 'ctrl++', press: { key: '+', code: 'Equal', ctrlKey: true, shiftKey: true }, expect: true, name: 'ctrl++ addresses the main-row plus', label: 'Ctrl+Shift+=' },
+  { hotkey: 'ctrl+plus', press: { key: '+', code: 'Equal', ctrlKey: true, shiftKey: true }, expect: true, name: 'ctrl+plus is an alias for the main-row plus', label: 'Ctrl+Shift+=' },
+  { hotkey: 'ctrl+', press: { key: '+', code: 'Equal', ctrlKey: true, shiftKey: true }, expect: false, name: 'a lone trailing plus is an error, not ctrl+plus', label: '配置无效' },
+  // 方向键的 left/right 曾经被鼠标别名抢走，手写 ctrl+left 变成 Ctrl+Mouse1。
+  { hotkey: 'ctrl+left', press: { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true }, expect: true, name: 'ctrl+left is the left arrow', label: 'Ctrl+←' },
+  { hotkey: 'ctrl+left', press: { key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true }, expect: false, name: 'the right arrow does not fire the left arrow' },
+  { hotkey: 'ctrl+right', press: { key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true }, expect: true, name: 'ctrl+right is the right arrow', label: 'Ctrl+→' },
+  // 手写 shift+数字：浏览器报的是 Shift 后的符号，反查不到就永远不触发。
+  { hotkey: 'ctrl+shift+1', press: { key: '!', code: 'Digit1', ctrlKey: true, shiftKey: true }, expect: true, name: 'ctrl+shift+1 matches the shifted digit', label: 'Ctrl+Shift+1' },
+  { hotkey: 'ctrl+shift+1', press: { key: '1', code: 'Digit1', ctrlKey: true }, expect: false, name: 'plain 1 does not fire ctrl+shift+1' },
   { hotkey: 'ctrl+a+b', press: { key: 'a', ctrlKey: true }, expect: null, name: 'two non-modifier keys are rejected' },
   { hotkey: 'ctrl+shift+/', press: { key: '?', ctrlKey: true, shiftKey: true }, expect: true, name: 'ctrl+shift+symbol matches the shifted character' },
   { hotkey: 'F13', press: { key: 'F13' }, expect: null, name: 'F13 is rejected' },
@@ -793,17 +915,18 @@ for (const scenario of [
 
 // 鼠标侧键是独立的输入来源，走同一套闸门。
 for (const scenario of [
-  { hotkey: 'ctrl+mouse4', press: { button: 3, ctrlKey: true }, expect: true, name: 'ctrl+mouse4 works', label: 'Ctrl+Mouse4' },
+  { hotkey: 'ctrl+mouse4', press: { button: 3, ctrlKey: true }, expect: true, name: 'ctrl+mouse4 works', label: 'Ctrl+鼠标下侧键' },
   { hotkey: 'ctrl+mouse4', press: { button: 0, ctrlKey: true }, expect: false, name: 'left click does not fire ctrl+mouse4' },
-  { hotkey: 'mouse4', press: { button: 3 }, expect: true, name: 'bare side button works', label: 'Mouse4' },
-  { hotkey: 'mouse5', press: { button: 4 }, expect: true, name: 'bare forward button works', label: 'Mouse5' },
-  { hotkey: 'mouse3', press: { button: 2 }, expect: true, name: 'desktop bare right button works', label: 'Mouse3' },
-  { hotkey: 'right', press: { button: 2 }, expect: true, name: 'bare right alias works', label: 'Mouse3' },
+  { hotkey: 'mouse4', press: { button: 3 }, expect: true, name: 'bare side button works', label: '鼠标下侧键' },
+  { hotkey: 'mouse5', press: { button: 4 }, expect: true, name: 'bare forward button works', label: '鼠标上侧键' },
+  { hotkey: 'mouse3', press: { button: 2 }, expect: true, name: 'desktop bare right button works', label: '鼠标右键' },
+  // 鼠标别名只剩 middle/back/forward：left/right 归方向键（见上面的键盘用例）。
+  { hotkey: 'ctrl+left', press: { button: 0, ctrlKey: true }, expect: false, name: 'the left arrow binding does not swallow the left click' },
   { hotkey: 'mouse3', press: { button: 0 }, expect: false, name: 'left click does not fire bare mouse3' },
   { hotkey: 'mouse2', press: { button: 1 }, expect: null, name: 'bare middle button is rejected' },
   { hotkey: 'mouse1', press: { button: 0 }, expect: null, name: 'bare left click is rejected' },
-  { hotkey: 'ctrl+back', press: { button: 3, ctrlKey: true }, expect: true, name: 'back alias works', label: 'Ctrl+Mouse4' },
-  { hotkey: 'ctrl+mouse2', press: { button: 1, ctrlKey: true }, expect: true, name: 'middle click works', label: 'Ctrl+Mouse2' },
+  { hotkey: 'ctrl+back', press: { button: 3, ctrlKey: true }, expect: true, name: 'back alias works', label: 'Ctrl+鼠标下侧键' },
+  { hotkey: 'ctrl+mouse2', press: { button: 1, ctrlKey: true }, expect: true, name: 'middle click works', label: 'Ctrl+鼠标中键（滚轮）' },
   { hotkey: 'ctrl+F8', press: { button: 3, ctrlKey: true }, expect: false, name: 'keyboard binding ignores mouse events' },
 ]) {
   const state = { available: true, configForms: makeForms(scenario.hotkey) }
@@ -913,17 +1036,16 @@ delete globalThis.location
 }
 
 
-// ---- Case 10: 未绑定键位时的首次引导 ----
+// ---- Case 10: 未绑定键位时的启用提示（只说明，不放录制框） ----
 {
   const forms = makeForms('')
   const saved = []
   const underlying = forms.get()
   underlying.mutate = async (ops) => { saved.push(ops[0].value); return true }
-  const state = { available: true, configForms: forms }
-  const { doc, win, keydown } = makeDom()
+  const { doc, win } = makeDom()
   const { React, render } = makeReact()
   const plugin = load({ React, doc, win })
-  const { ctx, slots } = makeCtx(state)
+  const { ctx, slots } = makeCtx({ available: true, configForms: forms })
   plugin.apply(ctx)
   await wait(250)
   const entry = slots.find((s) => s.key === 'plugins.bundle.activation')
@@ -931,84 +1053,20 @@ delete globalThis.location
   const dismissed = []
   const show = () => render(Component, { packageName: OURS, onDismiss: () => dismissed.push(1), onOpenDetails: () => {} })
   const tree = show()
-  check('unbound shows the setup guide', textOf(tree).includes('先设一个快捷键'), textOf(tree).slice(0, 80))
-  const input = findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
-  check('setup guide has a capture field', input !== undefined)
-  if (input) {
-    input.props.onFocus()
+  const text = textOf(tree)
+  check('unbound shows the setup notice', text.includes('语音输入还没设快捷键'), text.slice(0, 80))
+  check('the notice names the row to configure', text.includes('「语音输入快捷键」那一行'), text.slice(0, 220))
+  check('the notice points read-aloud at its own row', text.includes('「语音朗读快捷键」'), text.slice(0, 280))
+  check('the notice has no capture field', findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框') === undefined)
+  check('the notice has no save button', findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存') === undefined)
+  const ack = findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '知道了')
+  check('the notice has a single acknowledgement', ack !== undefined)
+  if (ack) {
+    ack.props.onClick()
     await flush()
-    pressKey(keydown, { key: 'F9', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
-    await flush()
-    const afterKey = show()
-    const filled = findNode(afterKey, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
-    check('pressing a combo fills the setup field', filled !== undefined && filled.props.value === 'ctrl+f9', String(filled && filled.props.value))
-    const saveBtn = findNode(afterKey, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
-    check('setup guide offers 保存', saveBtn !== undefined)
-    if (saveBtn) {
-      saveBtn.props.onClick()
-      await flush()
-      check('saving writes the recorded combo', saved.length === 1 && saved[0] === 'ctrl+f9', JSON.stringify(saved))
-      check('guide closes after saving', show() === null)
-    }
+    check('acknowledging closes the notice', show() === null && dismissed.length === 1)
   }
-}
-
-// 首次引导里的保存同样按官方目录校验，冲突时不写配置。
-{
-  const forms = makeForms('')
-  const saved = []
-  const underlying = forms.get()
-  underlying.mutate = async (ops) => { saved.push(ops[0].value); return true }
-  const shortcuts = {
-    catalog: { getSnapshot: () => [{ id: 'settings.open', label: '打开设置', binding: { code: 'F8', modifiers: ['control'] } }], subscribe: () => () => {} },
-    describeBinding: (binding) => ({ binding, keys: [binding.code], issue: null, conflicts: ['settings.open'] }),
-  }
-  const { doc, win, keydown } = makeDom()
-  const { React, render } = makeReact()
-  const plugin = load({ React, doc, win })
-  const { ctx, slots } = makeCtx({ available: true, configForms: forms, shortcuts })
-  plugin.apply(ctx)
-  await wait(250)
-  const Component = slots.find((s) => s.key === 'plugins.bundle.activation').registration.component
-  const show = () => render(Component, { packageName: OURS, onDismiss: () => {}, onOpenDetails: () => {} })
-  let tree = show()
-  const input = findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
-  input.props.onFocus()
-  await flush()
-  pressKey(keydown, { key: 'F8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
-  await flush()
-  tree = show()
-  const saveBtn = findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
-  await saveBtn.props.onClick()
-  await flush()
-  tree = show()
-  check('first-run save is blocked by an official conflict', saved.length === 0 && textOf(tree).includes('无法保存'),
-    JSON.stringify(saved) + ' ' + textOf(tree).slice(-160))
-}
-
-// 稍后可以退出，不做任何修改。
-{
-  const forms = makeForms('')
-  const saved = []
-  const underlying = forms.get()
-  underlying.mutate = async (ops) => { saved.push(ops[0].value); return true }
-  const state = { available: true, configForms: forms }
-  const { doc, win } = makeDom()
-  const { React, render } = makeReact()
-  const plugin = load({ React, doc, win })
-  const { ctx, slots } = makeCtx(state)
-  plugin.apply(ctx)
-  await wait(250)
-  const Component = slots.find((s) => s.key === 'plugins.bundle.activation').registration.component
-  const dismissed = []
-  const show = () => render(Component, { packageName: OURS, onDismiss: () => dismissed.push(1), onOpenDetails: () => {} })
-  const defer = findNode(show(), (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '稍后')
-  check('setup guide offers 稍后', defer !== undefined)
-  if (defer) {
-    defer.props.onClick()
-    await flush()
-    check('defer closes the guide without saving', show() === null && saved.length === 0 && dismissed.length === 1)
-  }
+  check('the notice never writes config', saved.length === 0, JSON.stringify(saved))
 }
 
 
@@ -1040,7 +1098,7 @@ delete globalThis.location
   const { ctx, slots } = makeCtx(ctxState)
   plugin.apply(ctx)
   await flush()
-  const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+  const Component = rowConfigComponent(slots, 'voice-hotkey')
   // ConfigView 返回的是真实页面组件，所以再往里渲染一层。
   const outer = render(Component, {})
   const tree = outer && typeof outer.type === 'function' ? render(outer.type, outer.props) : outer
@@ -1050,7 +1108,7 @@ delete globalThis.location
   if (setBtn) {
     setBtn.props.onClick()
     await flush()
-    check('设为默认 stores the current key', state.defaultHotkey === 'ctrl+F8', JSON.stringify(state))
+    check('设为默认 stores the current key', String(state.defaultHotkey).toLowerCase() === 'ctrl+f8', JSON.stringify(state))
   }
   state.hotkey = 'mouse4'
   const outer2 = render(Component, {})
@@ -1060,7 +1118,7 @@ delete globalThis.location
   if (resetBtn) {
     resetBtn.props.onClick()
     await flush()
-    check('恢复默认 restores the saved default', state.hotkey === 'ctrl+F8', JSON.stringify(state))
+    check('恢复默认 restores the saved default', String(state.hotkey).toLowerCase() === 'ctrl+f8', JSON.stringify(state))
   }
   // 没有默认值时，恢复默认等于清空（未绑定）。
   const state2 = { hotkey: 'mouse4', defaultHotkey: '' }
@@ -1078,7 +1136,7 @@ delete globalThis.location
   const ctx2 = makeCtx({ available: true, configForms: forms2 })
   plugin2.apply(ctx2.ctx)
   await flush()
-  const comp2 = ctx2.slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+  const comp2 = rowConfigComponent(ctx2.slots, 'voice-hotkey')
   const outer3 = made2.render(comp2, {})
   const tree3 = outer3 && typeof outer3.type === 'function' ? made2.render(outer3.type, outer3.props) : outer3
   const reset2 = findNode(tree3, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '恢复默认')
@@ -1235,7 +1293,7 @@ for (const scenario of [
 }
 
 // 自动发送各场景只动 autoSend 字段，键位本身应原样保留。
-check('Ctrl+F8 is still the label after a valid change', lastResult.state.hotkey === 'ctrl+F8', JSON.stringify(lastResult.state))
+check('Ctrl+F8 is still the label after a valid change', String(lastResult.state.hotkey).toLowerCase() === 'ctrl+f8', JSON.stringify(lastResult.state))
 check('display uses friendly names', (() => {
   const state = { available: true, configForms: makeForms('ctrl+ArrowUp') }
   const { doc, win } = makeDom()
@@ -1266,7 +1324,7 @@ check('display uses friendly names', (() => {
   const { ctx, slots } = makeCtx({ available: true, configForms: forms })
   plugin.apply(ctx)
   await flush()
-  const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+  const Component = rowConfigComponent(slots, 'voice-hotkey')
   const redraw = () => {
     const outer = render(Component, {})
     return outer && typeof outer.type === 'function' ? render(outer.type, outer.props) : outer
@@ -1420,7 +1478,7 @@ check('display uses friendly names', (() => {
   const plugin = load({ React, doc, win })
   const { ctx, slots } = makeCtx({ available: true, configForms: forms })
   plugin.apply(ctx)
-  const Component = slots.find((entry) => entry.key === 'plugins.bundle.config').registration.component
+  const Component = rowConfigComponent(slots, 'voice-hotkey')
   const page = () => {
     const outer = render(Component, {})
     return outer && typeof outer.type === 'function' ? render(outer.type, outer.props) : outer
@@ -1432,30 +1490,27 @@ check('display uses friendly names', (() => {
   await flush()
   tree = page()
   const after = findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框').props.value
-  check('a rejected reset keeps the current text', before === 'ctrl+F8' && after === before, JSON.stringify({ before, after }))
+  check('a rejected reset keeps the current text', String(before).toLowerCase() === 'ctrl+f8' && after === before, JSON.stringify({ before, after }))
   check('a rejected reset surfaces a readable error', textOf(tree).includes('保存失败，请重试'), textOf(tree))
 }
 
-// ---- Case 17: Esc 先退出键位录制再关弹窗 ----
+// ---- Case 17: Esc 可以关掉启用提示 ----
 {
   const { doc, win, keydown } = makeDom()
   const { React, render } = makeReact()
   const plugin = load({ React, doc, win })
   const { ctx, slots } = makeCtx({ available: true, configForms: makeForms('') })
   plugin.apply(ctx)
-  // 首次设置向导会故意等依赖探测的宽限期走完。
+  // 启用提示会故意等依赖探测的宽限期走完。
   await wait(250)
   await flush()
   const Component = slots.find((entry) => entry.key === 'plugins.bundle.activation').registration.component
-  const show = () => render(Component, { packageName: OURS, onDismiss: () => {}, onOpenDetails: () => {} })
-  let tree = show()
-  const input = findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
-  input.props.onFocus()
-  tree = show()
+  const dismissed = []
+  const show = () => render(Component, { packageName: OURS, onDismiss: () => dismissed.push(1), onOpenDetails: () => {} })
+  check('the notice is visible before the test', textOf(show()).includes('语音输入还没设快捷键'))
   pressKey(keydown, { key: 'Escape' })
-  tree = show()
-  check('Escape cancels hotkey recording with a visible note', textOf(tree).includes('已取消'), textOf(tree))
-  check('Escape during recording does not dismiss the setup guide', textOf(tree).includes('先设一个快捷键'), textOf(tree))
+  await flush()
+  check('Escape closes the setup notice', show() === null && dismissed.length === 1, JSON.stringify(dismissed))
 }
 
 // ---- Case 18: 重复 apply 与迟到的旧清理互不干扰 ----
@@ -1466,12 +1521,14 @@ check('display uses friendly names', (() => {
   const second = makeCtx({ available: true, configForms: makeForms('ctrl+F8') })
   plugin.apply(first.ctx)
   plugin.apply(second.ctx)
-  check('repeat apply leaves one pair of keydown listeners', keydown.length === 2, String(keydown.length))
-  check('repeat apply disposes the old slot registrations', first.slots.length === 0 && second.slots.length === 5, JSON.stringify([first.slots.length, second.slots.length]))
+  // 两个浏览器半各挂自己的监听：语音半 2 个（派发 + 录制），朗读半 1 个。
+  check('repeat apply leaves one set of keydown listeners per half', keydown.length === 3, String(keydown.length))
+  check('repeat apply disposes the old slot registrations', first.slots.length === 0 && second.slots.length === 10, JSON.stringify([first.slots.length, second.slots.length]))
   first.effects[0]()
-  check('late old cleanup cannot remove the new diagnostic or listeners', keydown.length === 2 && win.__voiceHotkey !== undefined)
-  second.effects[0]()
-  check('final cleanup removes listeners, title marker and diagnostics', keydown.length === 0 && !doc.title.includes('·voice:') && win.__voiceHotkey === undefined, doc.title)
+  check('late old cleanup cannot remove the new diagnostic or listeners', keydown.length === 3 && win.__voiceHotkey !== undefined)
+  for (const dispose of second.effects) if (typeof dispose === 'function') dispose()
+  check('final cleanup removes listeners and the title marker',
+    keydown.length === 0 && !doc.title.includes('·voice:') && win.__voiceHotkey === undefined, doc.title)
 }
 
 // ---- Case 19: 插入可能早于“识别中”条目消失 ----
@@ -1525,7 +1582,7 @@ check('display uses friendly names', (() => {
     check('conflict probe asked the official service once with the physical code',
       JSON.stringify(shortcuts.describeCalls) === JSON.stringify([{ code: 'F8', modifiers: ['control'] }]),
       JSON.stringify(shortcuts.describeCalls))
-    const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+    const Component = rowConfigComponent(slots, 'voice-hotkey')
     const page = () => {
       const outer = render(Component, {})
       return outer && typeof outer.type === 'function' ? render(outer.type, outer.props) : outer
@@ -1542,8 +1599,9 @@ check('display uses friendly names', (() => {
       JSON.stringify({ invalid: conflictInput && conflictInput.props['aria-invalid'], disabled: conflictSave && conflictSave.props.disabled }))
     const badgeEntry = slots.find((s) => s.key === 'conversation.input.right')
     const badge = render(badgeEntry.registration.component, {})
+    const badgeKey = keyButtonOf(badge)
     check('composer badge title carries the same conflict note',
-      (badge.props && badge.props.title || '').includes('打开设置'), String(badge.props && badge.props.title))
+      ((badgeKey && badgeKey.props.title) || '').includes('打开设置'), String(badgeKey && badgeKey.props.title))
     // 目录变化后提示随之消失：移除冲突行并通知订阅者。
     shortcuts.replaceRows(catalog.filter((row) => row.id !== 'settings.open'))
     const tree2 = page()
@@ -1587,7 +1645,7 @@ check('display uses friendly names', (() => {
       const { ctx, slots } = makeCtx(ctxState)
       plugin.apply(ctx)
       await flush()
-      const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+      const Component = rowConfigComponent(slots, 'voice-hotkey')
       const outer = render(Component, {})
       let tree = outer && typeof outer.type === 'function' ? render(outer.type, outer.props) : outer
       const save = findNode(tree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
@@ -1601,20 +1659,20 @@ check('display uses friendly names', (() => {
     {
       const forms = makeTrackingForms('ctrl+F8')
       const tree = await renderSave(forms, makeShortcuts(catalog))
-      check('official conflict blocks saving', forms.state.hotkey === 'ctrl+F8' && textOf(tree).includes('无法保存'),
+      check('official conflict blocks saving', String(forms.state.hotkey).toLowerCase() === 'ctrl+f8' && textOf(tree).includes('无法保存'),
         JSON.stringify(forms.state) + ' ' + textOf(tree).slice(-160))
     }
     {
       const forms = makeTrackingForms('ctrl+w')
       const tree = await renderSave(forms, makeShortcuts([], 'reserved'))
-      check('official issue blocks saving', forms.state.hotkey === 'ctrl+w' && textOf(tree).includes('无法保存'),
+      check('official issue blocks saving', String(forms.state.hotkey).toLowerCase() === 'ctrl+w' && textOf(tree).includes('无法保存'),
         JSON.stringify(forms.state) + ' ' + textOf(tree).slice(-160))
     }
     {
       const forms = makeTrackingForms('ctrl+F8')
       const tree = await renderSave(forms, undefined)
       check('missing official service allows saving with a warning',
-        forms.state.hotkey === 'ctrl+F8' && textOf(tree).includes('当前无法检查官方快捷键目录'),
+        String(forms.state.hotkey).toLowerCase() === 'ctrl+f8' && textOf(tree).includes('当前无法检查官方快捷键目录'),
         JSON.stringify(forms.state) + ' ' + textOf(tree).slice(-160))
     }
   }
@@ -1682,7 +1740,7 @@ check('display uses friendly names', (() => {
   const { ctx, slots } = makeCtx({ available: true, configForms: forms })
   plugin.apply(ctx)
   await flush()
-  const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+  const Component = rowConfigComponent(slots, 'voice-hotkey')
   const page = () => {
     const outer = render(Component, {})
     return outer && typeof outer.type === 'function' ? render(outer.type, outer.props) : outer
@@ -1712,7 +1770,7 @@ check('display uses friendly names', (() => {
     const save = findButton(tree, '保存')
     await save.props.onClick()
     await flush()
-    check('manual input saves into the config', state.hotkey === 'ctrl+alt+P', JSON.stringify(state))
+    check('manual input saves into the config', String(state.hotkey).toLowerCase() === 'ctrl+alt+p', JSON.stringify(state))
     const field2 = input(tree)
     field2.props.onChange({ target: { value: 'ctrl+a+b' } })
     await flush()
@@ -1756,7 +1814,7 @@ check('display uses friendly names', (() => {
     const ctx3 = makeCtx({ available: true, configForms: forms3 })
     plugin3.apply(ctx3.ctx)
     await flush()
-    const comp3 = ctx3.slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+    const comp3 = rowConfigComponent(ctx3.slots, 'voice-hotkey')
     const page3 = () => {
       const outer = made3.render(comp3, {})
       return outer && typeof outer.type === 'function' ? made3.render(outer.type, outer.props) : outer
@@ -1800,7 +1858,7 @@ check('display uses friendly names', (() => {
     const applied = makeCtx({ available: true, configForms: forms })
     plugin.apply(applied.ctx)
     await flush()
-    const comp = applied.slots.find((slot) => slot.key === 'plugins.bundle.config').registration.component
+    const comp = rowConfigComponent(applied.slots, 'voice-hotkey')
     const page = () => {
       const outer = made.render(comp, {})
       return outer && typeof outer.type === 'function' ? made.render(outer.type, outer.props) : outer
@@ -1851,7 +1909,7 @@ check('display uses friendly names', (() => {
       await flush()
       const helpTree = page()
       check('key help dialog explains mouse restrictions',
-        textOf(helpTree).includes('键位设置说明') && textOf(helpTree).includes('Mouse4/Mouse5')
+        textOf(helpTree).includes('键位设置说明') && textOf(helpTree).includes('mouse1–mouse5')
           && textOf(helpTree).includes('官方快捷键目录'), textOf(helpTree).slice(-320))
       const closeHelp = findNode(helpTree, (node) => node.props && typeof node.props.onClick === 'function' && node.props['aria-label'] === '关闭')
       await closeHelp.props.onClick()
@@ -2319,7 +2377,7 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
   const first = makeCtx({ available: true })
   plugin.apply(first.ctx)
   await flush()
-  const comp = first.slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+  const comp = rowConfigComponent(first.slots, 'voice-hotkey')
   const mounted = made.render(comp, {})
   made.render(mounted.type, mounted.props)
   // 表单消失（插件重新 apply / 命名空间被切走）时页面还挂在界面上，要重渲染。
@@ -2440,14 +2498,18 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
   const { ctx, slots } = makeCtx({ available: true, configForms: forms })
   plugin.apply(ctx)
   await wait(250)
-  const Component = slots.find((s) => s.key === 'plugins.bundle.activation').registration.component
-  const show = () => made.render(Component, { packageName: OURS, onDismiss: () => {}, onOpenDetails: () => {} })
+  // 录制框在行级设置页里（启用提示不再放录制框）。
+  const Component = rowConfigComponent(slots, 'voice-hotkey')
+  const show = () => {
+    const outer = made.render(Component, {})
+    return outer && typeof outer.type === 'function' ? made.render(outer.type, outer.props) : outer
+  }
   const field = (tree) => findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
   const recorded = [
-    { key: '+', code: 'NumpadAdd', expected: 'ctrl+num+' },
-    { key: '*', code: 'NumpadMultiply', expected: 'ctrl+num*' },
-    { key: '/', code: 'NumpadDivide', expected: 'ctrl+num/' },
-    { key: '.', code: 'NumpadDecimal', expected: 'ctrl+num.' },
+    { key: '+', code: 'NumpadAdd', expected: 'Ctrl+Num+' },
+    { key: '*', code: 'NumpadMultiply', expected: 'Ctrl+Num*' },
+    { key: '/', code: 'NumpadDivide', expected: 'Ctrl+Num/' },
+    { key: '.', code: 'NumpadDecimal', expected: 'Ctrl+Num.' },
   ]
   for (const item of recorded) {
     field(show()).props.onFocus()
@@ -2460,7 +2522,7 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
   const saveBtn = findNode(show(), (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
   await saveBtn.props.onClick()
   await flush()
-  check('the recorded numpad combo is saved as written', saved.length === 1 && saved[0] === 'ctrl+num.', JSON.stringify(saved))
+  check('the recorded numpad combo is saved as written', saved.length === 1 && saved[0] === 'Ctrl+Num.', JSON.stringify(saved))
 }
 
 // ---- 录制层拒绝 F13 及以上 ---------------------------------------------------
@@ -2471,8 +2533,11 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
   const { ctx, slots } = makeCtx({ available: true, configForms: makeForms('') })
   plugin.apply(ctx)
   await wait(250)
-  const Component = slots.find((s) => s.key === 'plugins.bundle.activation').registration.component
-  const show = () => made.render(Component, { packageName: OURS, onDismiss: () => {}, onOpenDetails: () => {} })
+  const Component = rowConfigComponent(slots, 'voice-hotkey')
+  const show = () => {
+    const outer = made.render(Component, {})
+    return outer && typeof outer.type === 'function' ? made.render(outer.type, outer.props) : outer
+  }
   const field = (tree) => findNode(tree, (node) => node.props && node.props['aria-label'] === '快捷键录制框')
   field(show()).props.onFocus()
   await flush()
@@ -2488,13 +2553,15 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
 {
   // 静音自动停止只在「按一次切换」模式下有意义：切到按住说话时开关与判定时长
   // 置灰禁用，同时把配置写成关闭，避免切回来时又悄悄变成开启。
-  const mountPage = async (overrides) => {
+  const mountPage = async (overrides, only) => {
+    const readAloudState = { hotkey: '', defaultHotkey: '' }
     const state = {
       hotkey: 'ctrl+F8', defaultHotkey: '', autoSend: false, autoSendDelay: 0, autoSendBusy: 'queue',
       triggerMode: 'toggle', holdMinMs: 200, silenceAutoStop: false, silenceMs: 2000,
       ...overrides,
     }
     const ops = []
+    const readAloudOps = []
     const form = {
       getSnapshot: () => ({ value: { ...state }, revision: 1 }),
       mutate: async (next) => {
@@ -2503,12 +2570,27 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
       },
       subscribe: () => () => {},
     }
+    const readAloudForm = {
+      getSnapshot: () => ({ value: { ...readAloudState }, revision: 1 }),
+      mutate: async (next) => {
+        for (const op of next) { readAloudOps.push(op); readAloudState[op.path[0]] = op.value }
+        return true
+      },
+      subscribe: () => () => {},
+    }
     const forms = {
-      get: () => form,
+      get: (ns) => (ns === 'include:voice-read-aloud' ? readAloudForm : form),
       describe: () => ({
         subscribe: () => () => {},
         ensure: async () => {},
-        getSnapshot: () => ({ view: { namespaces: [{ ns: 'include:voice-hotkey', value: { ...state } }] } }),
+        getSnapshot: () => ({
+          view: {
+            namespaces: [
+              ...(only === 'read-aloud' ? [] : [{ ns: 'include:voice-hotkey', value: { ...state } }]),
+              ...(only === 'voice' ? [] : [{ ns: 'include:voice-read-aloud', value: { ...readAloudState } }]),
+            ],
+          },
+        }),
       }),
     }
     const { doc, win } = makeDom()
@@ -2517,11 +2599,20 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
     const { ctx, slots } = makeCtx({ available: true, configForms: forms })
     plugin.apply(ctx)
     await wait(120)
-    const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
-    const redraw = () => {
-      const outer = made.render(Component, {})
-      return outer && typeof outer.type === 'function' ? made.render(outer.type, outer.props) : outer
+    const Component = rowConfigComponent(slots, 'voice-hotkey')
+    // 朗读卡由朗读半的组件渲染、经小桥嵌进本页，桩件不会自动展开函数子组件；
+    // 这里手工递归展开，得到和用户看到的同一棵树。
+    const expand = (node) => {
+      if (node === null || typeof node !== 'object') return node
+      if (Array.isArray(node)) return node.flat(Infinity).map(expand)
+      if (typeof node.type === 'function') return expand(made.render(node.type, node.props || {}))
+      if (!Array.isArray(node.children)) return node
+      return { ...node, children: node.children.flat(Infinity).map(expand) }
     }
+    const redraw = () => expand(made.render(Component, {}))
+    // 表单要等 useEffect 跑完才挂上，先渲染一次再取树。
+    redraw()
+    await flush()
     return { tree: redraw(), redraw, state, ops }
   }
   const pick = (tree, label) => findNode(tree, (node) => node.props && node.props['aria-label'] === label)
@@ -2612,10 +2703,20 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
     const { ctx, slots } = makeCtx({ available: true, configForms: forms })
     plugin.apply(ctx)
     await wait(120)
-    const Component = slots.find((s) => s.key === 'plugins.bundle.config').registration.component
+    const Component = rowConfigComponent(slots, 'voice-hotkey')
+    // 朗读卡由朗读半的组件渲染、经小桥嵌进本页；桩件不会自动展开函数子组件，
+    // 这里手工递归展开，得到和用户看到的同一棵树。
+    const expand = (node) => {
+      if (node === null || typeof node !== 'object') return node
+      if (Array.isArray(node)) return node.flat(Infinity).map(expand)
+      if (typeof node.type === 'function') return expand(made.render(node.type, node.props || {}))
+      if (!Array.isArray(node.children)) return node
+      return { ...node, children: node.children.flat(Infinity).map(expand) }
+    }
     const redraw = () => {
       const outer = made.render(Component, {})
-      return outer && typeof outer.type === 'function' ? made.render(outer.type, outer.props) : outer
+      const one = outer && typeof outer.type === 'function' ? made.render(outer.type, outer.props) : outer
+      return expand(one)
     }
     return { tree: redraw(), redraw, state, ops }
   }
@@ -2683,7 +2784,996 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
       && pick(afterInvalid, '静音判定时长（秒）').props.value === '2', JSON.stringify(invalid.ops))
 }
 
+// ---- Case 28: 独立检测层（探测表 + 共享事件路由） ------------------------------
+{
+  // 检测层是独立组件：每个功能在 DEPENDENCY_PROBES 里登记「键名 → 依赖服务」，
+  // 结论统一从这层读，组件不各自探测。两个探测共享一个 internal/service 监听，
+  // 事件按服务名路由到各自的检测单元；宽限期每单元独立，服务撤下也发事件，无需轮询。
+  const mount = async (stateOverrides) => {
+    const state = { available: true, ...stateOverrides }
+    const { doc, win } = makeDom()
+    const { React, render } = makeReact()
+    const plugin = load({ React, doc, win })
+    const { ctx, slots, serviceEvents } = makeCtx(state)
+    plugin.apply(ctx)
+    await wait(250)
+    return { win, serviceEvents, slots, state }
+  }
+
+  // 拆包后每个浏览器半只判自己的依赖：语音半看 remote.speech，朗读半看
+  // remote.readAloud，各自有自己的诊断对象与自己的服务事件监听。
+  const both = await mount({ readAloud: true })
+  check('the voice half reports its own dependency as ready',
+    both.win.__voiceHotkey.dependency === true,
+    JSON.stringify(both.win.__voiceHotkey.dependency))
+  check('the read-aloud half reports its own dependency as ready',
+    both.win.__voiceReadAloud !== undefined && both.win.__voiceReadAloud.dependency === true,
+    JSON.stringify(both.win.__voiceReadAloud))
+  check('each half subscribes to the service event on its own',
+    both.serviceEvents.length === 2, String(both.serviceEvents.length))
+  check('the detection layer keeps the ten slots', both.slots.length === 10, String(both.slots.length))
+
+  const onlyVoice = await mount({})
+  check('a missing read-aloud service leaves the voice verdict alone',
+    onlyVoice.win.__voiceHotkey.dependency === true && onlyVoice.win.__voiceReadAloud.dependency === false,
+    JSON.stringify({ voice: onlyVoice.win.__voiceHotkey.dependency, readAloud: onlyVoice.win.__voiceReadAloud.dependency }))
+  for (const fn of onlyVoice.serviceEvents) fn('remote.speech', { ok: true })
+  await flush()
+  check('a voice service event does not flip the read-aloud verdict',
+    onlyVoice.win.__voiceReadAloud.dependency === false,
+    JSON.stringify(onlyVoice.win.__voiceReadAloud))
+  // 事件按服务名路由：read-aloud 服务迟到时（get 先返回、事件再通知），
+  // 朗读半立刻翻转，语音半不动。
+  onlyVoice.state.readAloud = true
+  for (const fn of onlyVoice.serviceEvents) fn('remote.readAloud', { ok: true })
+  await flush()
+  check('a late read-aloud service event flips only the read-aloud half',
+    onlyVoice.win.__voiceReadAloud.dependency === true,
+    JSON.stringify(onlyVoice.win.__voiceReadAloud))
+}
+
+// ---- Case 29: 朗读键位设置行（组件 3）：行级页面 + 双向键位互斥 -------------------
+{
+  // 两个组件各自注册行级配置页，所以「朗读键位」只出现在「语音朗读快捷键」那一行；
+  // 行结构与语音键位行同构，保存时官方目录校验照旧，另加插件内部互斥：
+  // 朗读键位不得与语音键位相同，两个方向都拦截（两份表单在同一个 profile 里，
+  // 所以页面分开渲染、互斥仍然成立）。
+  const mountPage = async (overrides, extraCtx) => {
+    const { readAloudHotkey = '', readAloudDefaultHotkey = '', ...voiceOverrides } = overrides || {}
+    const readAloudState = { hotkey: readAloudHotkey, defaultHotkey: readAloudDefaultHotkey }
+    const state = {
+      hotkey: 'ctrl+F8', defaultHotkey: '', autoSend: false, autoSendDelay: 0, autoSendBusy: 'queue',
+      triggerMode: 'toggle', holdMinMs: 200, silenceAutoStop: false, silenceMs: 2000,
+      ...voiceOverrides,
+    }
+    const ops = []
+    const readAloudOps = []
+    const form = {
+      getSnapshot: () => ({ value: { ...state }, revision: 1 }),
+      mutate: async (next) => {
+        for (const op of next) { ops.push(op); state[op.path[0]] = op.value }
+        return true
+      },
+      subscribe: () => () => {},
+    }
+    const readAloudForm = {
+      getSnapshot: () => ({ value: { ...readAloudState }, revision: 1 }),
+      mutate: async (next) => {
+        for (const op of next) { readAloudOps.push(op); readAloudState[op.path[0]] = op.value }
+        return true
+      },
+      subscribe: () => () => {},
+    }
+    const forms = {
+      get: (ns) => (ns === 'include:voice-read-aloud' ? readAloudForm : form),
+      describe: () => ({
+        subscribe: () => () => {},
+        ensure: async () => {},
+        getSnapshot: () => ({
+          view: {
+            namespaces: [
+              { ns: 'include:voice-hotkey', value: { ...state } },
+              { ns: 'include:voice-read-aloud', value: { ...readAloudState } },
+            ],
+          },
+        }),
+      }),
+    }
+    const { doc, win, keydown } = makeDom()
+    const made = makeReact()
+    const plugin = load({ React: made.React, doc, win })
+    const { ctx, slots } = makeCtx({ available: true, configForms: forms, ...(extraCtx || {}) })
+    plugin.apply(ctx)
+    await wait(120)
+    // 朗读卡由朗读半渲染（另一个包的浏览器半），桩件不会自动展开函数子组件。
+    const expand = (node) => {
+      if (node === null || typeof node !== 'object') return node
+      if (Array.isArray(node)) return node.flat(Infinity).map(expand)
+      if (typeof node.type === 'function') return expand(made.render(node.type, node.props || {}))
+      if (!Array.isArray(node.children)) return node
+      return { ...node, children: node.children.flat(Infinity).map(expand) }
+    }
+    const voiceComponent = rowConfigComponent(slots, 'voice-hotkey')
+    const readAloudComponent = rowConfigComponent(slots, 'voice-read-aloud')
+    const redrawVoice = () => (voiceComponent === undefined ? null : expand(made.render(voiceComponent, {})))
+    const redrawReadAloud = () => (readAloudComponent === undefined ? null : expand(made.render(readAloudComponent, {})))
+    // 两个卡片的表单 hook 都要等自己的 effect 跑完才有值：先渲染一次挂上，flush 后再取树。
+    redrawVoice()
+    redrawReadAloud()
+    await flush()
+    return {
+      voice: redrawVoice(), ra: redrawReadAloud(), redrawVoice, redrawReadAloud,
+      state, ops, readAloudOps, keydown,
+    }
+  }
+  const pick = (tree, label) => findNode(tree, (node) => node.props && node.props['aria-label'] === label)
+  const allNodes = (node, out = []) => {
+    out.push(node)
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) if (child && typeof child === 'object') allNodes(child, out)
+    }
+    return out
+  }
+  const raRow = (tree) => allNodes(tree).find((node) => node.props && node.props['data-row'] === 'readaloud-keys')
+  const rowButton = (tree, text) => {
+    const row = raRow(tree)
+    return row && allNodes(row).find((node) => node.type === 'button'
+      && Array.isArray(node.children) && node.children.join('') === text)
+  }
+  const record = async (page, side, label, event) => {
+    const tree = side === 'ra' ? page.ra : page.voice
+    const target = pick(tree, label)
+    if (target === undefined) throw new Error('capture field missing: ' + label)
+    target.props.onFocus()
+    await flush()
+    const mid = side === 'ra' ? page.redrawReadAloud() : page.redrawVoice()
+    pressKey(page.keydown, event)
+    await flush()
+    const after = side === 'ra' ? page.redrawReadAloud() : page.redrawVoice()
+    return after
+  }
+
+  const shown = await mountPage({ readAloudHotkey: 'ctrl+F9' })
+  check('the read-aloud key row renders on its own page with the saved binding',
+    raRow(shown.ra) !== undefined
+      && pick(shown.ra, '朗读键位录制框') !== undefined
+      && pick(shown.ra, '朗读键位录制框').props.value === 'Ctrl+F9',
+    JSON.stringify({ row: raRow(shown.ra) !== undefined, value: pick(shown.ra, '朗读键位录制框') && pick(shown.ra, '朗读键位录制框').props.value }))
+  check('the read-aloud row shows title and the effective binding like the voice row',
+    textOf(raRow(shown.ra)).includes('朗读键位') && textOf(raRow(shown.ra)).includes('默认键位：')
+      && textOf(raRow(shown.ra)).includes('Ctrl+F9')
+      && textOf(raRow(shown.ra)).includes('当前生效'),
+    textOf(raRow(shown.ra)).slice(0, 200))
+
+  const clashRa = await mountPage({ hotkey: 'ctrl+F8', readAloudHotkey: '' })
+  const clashRaTree = await record(clashRa, 'ra', '朗读键位录制框', { key: 'F8', code: 'F8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
+  await rowButton(clashRaTree, '保存').props.onClick()
+  await flush()
+  const clashRaAfter = clashRa.redrawReadAloud()
+  check('saving a read-aloud key equal to the voice key is blocked',
+    clashRa.readAloudOps.length === 0
+      && textOf(clashRaAfter).includes('无法保存：这个组合已配给语音键位，请换一个键。'),
+    JSON.stringify({ rao: clashRa.readAloudOps, text: textOf(clashRaAfter).slice(-200) }))
+
+  const clashMic = await mountPage({ hotkey: '', readAloudHotkey: 'ctrl+F8' })
+  const clashMicTree = await record(clashMic, 'voice', '快捷键录制框', { key: 'F8', code: 'F8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
+  const micSave = findNode(clashMicTree, (node) => node.props && typeof node.props.onClick === 'function' && textOf(node) === '保存')
+  await micSave.props.onClick()
+  await flush()
+  check('saving a voice key equal to the read-aloud key is blocked from the other side',
+    !clashMic.ops.some((op) => op.path[0] === 'hotkey')
+      && textOf(clashMic.redrawVoice()).includes('无法保存：这个组合已配给朗读键位，请换一个键。'),
+    JSON.stringify(clashMic.ops))
+
+  const valid = await mountPage({ hotkey: 'ctrl+F8', readAloudHotkey: '' })
+  const validTree = await record(valid, 'ra', '朗读键位录制框', { key: 'F9', code: 'F9', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
+  await rowButton(validTree, '保存').props.onClick()
+  await flush()
+  check('a distinct read-aloud key saves into its own field',
+    valid.readAloudOps.some((op) => op.path[0] === 'hotkey' && String(op.value).toLowerCase() === 'ctrl+f9')
+      && textOf(valid.redrawReadAloud()).includes('已保存'),
+    JSON.stringify({ ops: valid.ops, readAloudOps: valid.readAloudOps }))
+
+  const restore = await mountPage({ readAloudHotkey: '', readAloudDefaultHotkey: 'ctrl+F7' })
+  await rowButton(restore.ra, '恢复默认').props.onClick()
+  await flush()
+  check('restoring the read-aloud default writes the read-aloud field',
+    restore.readAloudOps.some((op) => op.path[0] === 'hotkey' && String(op.value).toLowerCase() === 'ctrl+f7'),
+    JSON.stringify(restore.readAloudOps))
+
+  const asDefault = await mountPage({ readAloudHotkey: 'ctrl+F9', readAloudDefaultHotkey: '' })
+  await rowButton(asDefault.ra, '设为默认').props.onClick()
+  await flush()
+  check('set-as-default writes the read-aloud default field',
+    asDefault.readAloudOps.some((op) => op.path[0] === 'defaultHotkey' && String(op.value).toLowerCase() === 'ctrl+f9'),
+    JSON.stringify(asDefault.readAloudOps))
+
+  const wipe = await mountPage({ readAloudHotkey: 'ctrl+F9' })
+  await rowButton(wipe.ra, '清空').props.onClick()
+  await flush()
+  check('clearing the read-aloud key writes an empty binding',
+    wipe.readAloudOps.some((op) => op.path[0] === 'hotkey' && op.value === ''), JSON.stringify(wipe.readAloudOps))
+
+  const bothSame = await mountPage({ hotkey: 'ctrl+F8', readAloudHotkey: 'ctrl+F8' })
+  check('a saved read-aloud key equal to the voice key shows a persistent warning',
+    textOf(bothSame.ra).includes('朗读键位与语音键位相同，两个功能会同时响应；请改掉其中一个。'),
+    textOf(bothSame.ra).slice(0, 300))
+
+  const officialRa = await mountPage({ hotkey: 'ctrl+F9', readAloudHotkey: 'ctrl+F8' }, {
+    shortcuts: {
+      catalog: {
+        getSnapshot: () => [{ id: 'settings.open', label: '打开设置', binding: { code: 'F8', modifiers: ['control'] } }],
+        subscribe: () => () => {},
+      },
+      describeBinding(binding) {
+        const conflicts = binding.code === 'F8' && binding.modifiers.join('+') === 'control' ? ['settings.open'] : []
+        return { binding, keys: [binding.code], issue: null, conflicts }
+      },
+    },
+  })
+  check('a saved read-aloud key conflicting with the official catalog shows the occupation note',
+    textOf(officialRa.ra).includes('打开设置') && textOf(officialRa.ra).includes('占用'),
+    textOf(officialRa.ra).slice(0, 300))
+
+  // 组件拆分：朗读是独立组件，对应命名空间缺席（组件被禁用）时它的表整个消失，
+  // 语音表不受影响；反过来亦然。
+  // 行级配置页：宿主按 `<bundle>#<行 id>` 取组件，两行各挂各的卡。
+  const mountRow = async (rowId) => {
+    const made = makeReact()
+    const { doc, win } = makeDom()
+    const plugin = load({ React: made.React, doc, win })
+    const { ctx, slots } = makeCtx({ available: true })
+    plugin.apply(ctx)
+    await wait(120)
+    const wanted = '@shuning0128/dsh-voice-hotkey#' + rowId
+    const entry = slots.find((slot) => slot.key === 'plugins.row.config'
+      && slot.registration && slot.registration.registration
+      && slot.registration.registration.key === wanted)
+    const expand = (node) => {
+      if (node === null || typeof node !== 'object') return node
+      if (Array.isArray(node)) return node.flat(Infinity).map(expand)
+      if (typeof node.type === 'function') return expand(made.render(node.type, node.props || {}))
+      if (!Array.isArray(node.children)) return node
+      return { ...node, children: node.children.flat(Infinity).map(expand) }
+    }
+    const redraw = () => (entry === undefined ? null : expand(made.render(entry.registration.component, {})))
+    redraw()
+    await flush()
+    return { tree: redraw(), redraw }
+  }
+
+  // 行级配置页：点语音那一行只看到语音的设置，点朗读那一行只看到朗读的设置。
+  const voiceRow = await mountRow('voice-hotkey')
+  check('the voice row page shows only the voice settings',
+    pick(voiceRow.tree, '快捷键录制框') !== undefined
+      && textOf(voiceRow.tree).includes('触发方式')
+      && pick(voiceRow.tree, '朗读键位录制框') === undefined,
+    textOf(voiceRow.tree).slice(0, 200))
+  const readAloudRow = await mountRow('voice-read-aloud')
+  check('the read-aloud row page shows only the read-aloud settings',
+    pick(readAloudRow.tree, '朗读键位录制框') !== undefined
+      && pick(readAloudRow.tree, '快捷键录制框') === undefined
+      && !textOf(readAloudRow.tree).includes('触发方式'),
+    textOf(readAloudRow.tree).slice(0, 200))
+}
+
+// ---- Case 30: 检测层补测（focus / visible）与无轮询回归 -------------------------
+{
+  // Cordis 在服务挂载和撤下时都发 internal/service，所以不再 1.5 秒轮询；
+  // 服务事件兜不住的场景（如外壳恢复窗口才补挂服务）由窗口 focus 与页面
+  // 重新可见这两个时机补测；measure 只在结论真变化时通知，正常启动不闪红字。
+  const mount = async (stateOverrides) => {
+    const state = { available: true, ...stateOverrides }
+    const { doc, win, focus, documentListeners } = makeDom()
+    const { React } = makeReact()
+    const plugin = load({ React, doc, win })
+    const { ctx, serviceEvents } = makeCtx(state)
+    plugin.apply(ctx)
+    await wait(250)
+    return { win, focus, documentListeners, serviceEvents, state }
+  }
+
+  const late = await mount({ available: false })
+  check('a settled missing dependency stays false until something re-measures',
+    late.win.__voiceHotkey.dependency === false, String(late.win.__voiceHotkey.dependency))
+  late.state.available = true
+  fireFocus(late.focus)
+  await flush()
+  check('a window focus re-measure flips a late-mounted voice service',
+    late.win.__voiceHotkey.dependency === true, String(late.win.__voiceHotkey.dependency))
+
+  const shown = await mount({ available: false })
+  shown.state.available = true
+  fireVisibility(shown.documentListeners, 'visible')
+  await flush()
+  check('a page-visible re-measure flips a late-mounted voice service',
+    shown.win.__voiceHotkey.dependency === true, String(shown.win.__voiceHotkey.dependency))
+
+  const idle = await mount({ available: true, readAloud: true })
+  check('a settled ready pair reports both verdicts before the idle probe',
+    idle.win.__voiceHotkey.dependency === true && idle.win.__voiceReadAloud.dependency === true,
+    JSON.stringify([idle.win.__voiceHotkey.dependency, idle.win.__voiceReadAloud.dependency]))
+  idle.state.available = false
+  await wait(1700)
+  check('no polling flips the verdict when the service disappears without an event',
+    idle.win.__voiceHotkey.dependency === true, String(idle.win.__voiceHotkey.dependency))
+
+  const stack = await (async () => {
+    const { doc, win, focus, documentListeners } = makeDom()
+    const plugin = load({ React: makeReact().React, doc, win })
+    const first = makeCtx({ available: true })
+    const second = makeCtx({ available: true })
+    plugin.apply(first.ctx)
+    plugin.apply(second.ctx)
+    const counts = { focus: focus.length, visibility: documentListeners.length }
+    for (const dispose of second.effects) dispose()
+    for (const dispose of first.effects) dispose()
+    return { counts, after: { focus: focus.length, visibility: documentListeners.length } }
+  })()
+  // 两个浏览器半各挂一个 focus 补测；语音半另有自己的 visibilitychange（工具条跟随），
+  // 加上检测层的补测，一共三条。
+  check('repeat apply leaves one set of re-measure listeners per half',
+    stack.counts.focus === 2 && stack.counts.visibility === 3, JSON.stringify(stack.counts))
+  check('final cleanup removes the re-measure listeners too',
+    stack.after.focus === 0 && stack.after.visibility === 0, JSON.stringify(stack.after))
+}
+
+// ---- Case 31: 朗读通路：目标登记 → plan/synthesize → 播放与停止 ------------------
+{
+  // 热键读「当前会话最近一条已定稿回复」：assistant-actions 槽位上的隐身探针
+  // 把 (sessionId, messageId) 登记进目标表；触发时 plan() 拿切段，synthesize()
+  // 逐段取 base64 PCM 帧排队播放；同一目标再按一次即停止，中止后不再拉段。
+  const pcmBase64 = READ_ALOUD_TEST_PCM
+  const mountReadAloud = async (service) => {
+    const audio = makeFakeReadAloudAudio()
+    const { doc, win, keydown } = makeDom()
+    const made = makeReact()
+    const plugin = load({ React: made.React, doc, win })
+    // 播放引擎在按键手势回调里同步 new AudioContext；桩直接给一份假件。
+    win.AudioContext = function () { return audio.context }
+    const { ctx, slots } = makeCtx({
+      available: true,
+      readAloud: service,
+      configForms: makeForms('ctrl+F8', { readAloudHotkey: 'ctrl+F9' }),
+    })
+    plugin.apply(ctx)
+    await wait(120)
+    mountComposer({ made, applied: { slots }, dom: doc, getPhase: () => null, setPhase: () => {},
+      input: { draft: '', draftRev: 1, phase: 'plain', attachments: [] } })
+    const probeEntry = slots.find((slot) => slot.id === 'voice-hotkey-read-aloud-target')
+    made.render(probeEntry.registration.component, { sessionId: 'session-1', messageId: 'msg-9' })
+    await flush()
+    return { audio, keydown, win }
+  }
+  const pressReadAloud = (keydown) => pressKey(keydown, { key: 'F9', code: 'F9', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
+
+  const plans = []
+  const synth = []
+  const streaming = {
+    plan: async (request) => {
+      plans.push(request)
+      return { ok: true, value: { seq: 7, voice: 'zh_female', sampleRate: 16000,
+        segments: [{ start: 0, end: 100 }, { start: 100, end: 200 }], dispatchBelowMs: 60000 } }
+    },
+    synthesize: async function* (request) {
+      synth.push(request)
+      yield { pcm: pcmBase64 }
+    },
+  }
+  const full = await mountReadAloud(streaming)
+  const prevented = pressReadAloud(full.keydown)
+  check('the read-aloud hotkey is consumed once a target is registered', prevented === true)
+  await wait(60)
+  check('the trigger plans the registered finalized reply',
+    plans.length === 1 && plans[0].sessionId === 'session-1' && plans[0].messageId === 'msg-9',
+    JSON.stringify(plans))
+  check('both segments are synthesized in reading order',
+    synth.length === 2 && synth[0].seq === 7 && synth[0].voice === 'zh_female'
+      && synth[0].start === 0 && synth[1].start === 100 && synth[1].end === 200,
+    JSON.stringify(synth))
+  check('decoded frames are queued into the audio player', full.audio.started.length === 2, String(full.audio.started.length))
+  check('playback is marked active while audio is pending',
+    full.win.__voiceReadAloud.reading === true, String(full.win.__voiceReadAloud.reading))
+  await wait(450)
+  check('playback drains and closes the player when the reading finishes',
+    full.audio.closes.length === 1 && full.win.__voiceReadAloud.reading === false,
+    JSON.stringify({ closes: full.audio.closes.length, active: full.win.__voiceReadAloud.reading }))
+
+  let releaseFirst
+  const gate = new Promise((resolve) => { releaseFirst = resolve })
+  const gatedSynth = []
+  const gated = {
+    plan: async () => ({ ok: true, value: { seq: 3, voice: 'v', sampleRate: 16000,
+      segments: [{ start: 0, end: 100 }, { start: 100, end: 200 }], dispatchBelowMs: 60000 } }),
+    synthesize: async function* (request, signal) {
+      gatedSynth.push(request)
+      if (request.start === 0) await gate
+      if (signal && signal.aborted) return
+      yield { pcm: pcmBase64 }
+    },
+  }
+  const stopCase = await mountReadAloud(gated)
+  pressReadAloud(stopCase.keydown)
+  await wait(40)
+  check('a gated stream keeps the reading active mid-flight',
+    gatedSynth.length === 1 && stopCase.win.__voiceReadAloud.reading === true,
+    JSON.stringify({ synth: gatedSynth.length, active: stopCase.win.__voiceReadAloud.reading }))
+  pressReadAloud(stopCase.keydown)
+  await wait(40)
+  check('pressing the read-aloud key again stops the ongoing reading',
+    stopCase.win.__voiceReadAloud.reading === false && stopCase.audio.closes.length === 1,
+    JSON.stringify({ active: stopCase.win.__voiceReadAloud.reading, closes: stopCase.audio.closes.length }))
+  releaseFirst()
+  await wait(60)
+  check('an aborted reading does not request further segments or enqueue stale frames',
+    gatedSynth.length === 1 && stopCase.audio.started.length === 0,
+    JSON.stringify({ synth: gatedSynth.length, started: stopCase.audio.started.length }))
+}
+
+// ---- Case 32: 朗读门控与录音互斥 ------------------------------------------------
+{
+  // 缺依赖时朗读键不拦键（与语音键一致）；没有可朗读目标、录音中触发都给出
+  // 原因；朗读播放中按语音键先停朗读再开始录音。
+  const hintOf = (made, slots, id = 'voice-read-aloud-hint') => {
+    const entry = slots.find((slot) => slot.id === id)
+    return entry === undefined ? '' : textOf(made.render(entry.registration.component, {}))
+  }
+  const pressReadAloud = (keydown) => pressKey(keydown, { key: 'F9', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
+  const composerInput = { draft: '', draftRev: 1, phase: 'plain', attachments: [] }
+  const mountGate = async (readAloud) => {
+    const { doc, win, keydown } = makeDom()
+    const made = makeReact()
+    const plugin = load({ React: made.React, doc, win })
+    const { ctx, slots } = makeCtx({
+      available: true,
+      readAloud,
+      configForms: makeForms('ctrl+F8', { readAloudHotkey: 'ctrl+F9' }),
+    })
+    plugin.apply(ctx)
+    await wait(120)
+    return { doc, win, keydown, made, slots }
+  }
+
+  const missing = await mountGate(false)
+  const missingPrevented = pressReadAloud(missing.keydown)
+  check('the read-aloud hotkey stays with the browser while the plugin is missing',
+    missingPrevented === false && hintOf(missing.made, missing.slots).includes('朗读插件未启用'),
+    hintOf(missing.made, missing.slots))
+
+  const idlePlans = []
+  const idle = await mountGate({ plan: async (request) => { idlePlans.push(request); return { ok: false, error: new Error('never') } } })
+  const idlePrevented = pressReadAloud(idle.keydown)
+  check('a session without a finalized reply explains itself and consumes the key',
+    idlePrevented === true && idlePlans.length === 0
+      && hintOf(idle.made, idle.slots).includes('当前会话还没有可朗读的回复'),
+    hintOf(idle.made, idle.slots))
+
+  const busyPlans = []
+  const busy = await mountGate({ plan: async (request) => { busyPlans.push(request); return { ok: false, error: new Error('never') } } })
+  mountComposer({ made: busy.made, applied: { slots: busy.slots }, dom: busy.doc, getPhase: () => 'recording',
+    setPhase: () => {}, input: composerInput })
+  busy.made.render(busy.slots.find((slot) => slot.id === 'voice-hotkey-read-aloud-target').registration.component,
+    { sessionId: 'session-1', messageId: 'msg-9' })
+  await flush()
+  const busyPrevented = pressReadAloud(busy.keydown)
+  await flush()
+  check('a read-aloud trigger during recording is refused without planning',
+    busyPrevented === true && busyPlans.length === 0
+      && hintOf(busy.made, busy.slots).includes('正在录音，请先结束录音再朗读'),
+    hintOf(busy.made, busy.slots))
+
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const audio = makeFakeReadAloudAudio()
+  const gated = {
+    plan: async () => ({ ok: true, value: { seq: 5, voice: 'v', sampleRate: 16000,
+      segments: [{ start: 0, end: 100 }], dispatchBelowMs: 60000 } }),
+    synthesize: async function* (request, signal) {
+      await gate
+      if (signal && signal.aborted) return
+      yield { pcm: READ_ALOUD_TEST_PCM }
+    },
+  }
+  const interrupt = await mountGate(gated)
+  interrupt.win.AudioContext = function () { return audio.context }
+  const composer = mountComposer({ made: interrupt.made, applied: { slots: interrupt.slots }, dom: interrupt.doc,
+    getPhase: () => null, setPhase: () => {}, input: composerInput })
+  interrupt.made.render(interrupt.slots.find((slot) => slot.id === 'voice-hotkey-read-aloud-target').registration.component,
+    { sessionId: 'session-1', messageId: 'msg-2' })
+  await flush()
+  pressReadAloud(interrupt.keydown)
+  await wait(40)
+  check('the reading is active before the voice key arrives',
+    interrupt.win.__voiceReadAloud.reading === true, String(interrupt.win.__voiceReadAloud.reading))
+  pressKey(interrupt.keydown, { key: 'F8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })
+  await flush()
+  check('the voice key stops the reading first and then starts recording',
+    interrupt.win.__voiceReadAloud.reading === false && composer.clicks.includes('start')
+      && audio.closes.length === 1,
+    JSON.stringify({ active: interrupt.win.__voiceReadAloud.reading, clicks: composer.clicks, closes: audio.closes.length }))
+  release()
+  await wait(40)
+}
+
+// ---- Case 33: 配置页自检（挂不上时说人话）与识别方式说明 ------------------------
+{
+  // 同一次加载里先正常挂载拿到配置组件，再用「缺座位 / 表单形状不对」的上下文
+  // 重新 apply：旧组件还挂在界面上，重渲染时应该把自检结论说出来。
+  const mountConfig = async (second, settleMs = 0) => {
+    const { doc, win } = makeDom()
+    const made = makeReact()
+    const plugin = load({ React: made.React, doc, win })
+    const healthy = makeCtx({ available: true })
+    plugin.apply(healthy.ctx)
+    await flush()
+    const entry = rowConfigEntry(healthy.slots, 'voice-hotkey')
+    const component = entry.registration.component
+    const before = HOOK_VIOLATIONS.length
+    plugin.apply(makeCtx({ available: true, ...second }).ctx)
+    await flush()
+    // 自检有等待窗口：缺服务的场景要等窗口过去才会有结论。
+    if (settleMs > 0) await wait(settleMs)
+    const view = made.render(component, {})
+    const tree = view && typeof view.type === 'function' ? made.render(view.type, view.props) : view
+    return { text: textOf(tree), hookViolations: HOOK_VIOLATIONS.length - before }
+  }
+
+  const healthy = await mountConfig({})
+  check('a page with seats and forms shows the recognition note',
+    healthy.text.includes('本页不改变它') && healthy.text.includes('会产生费用'), healthy.text)
+  check('a healthy page says nothing about a failed self-check',
+    !healthy.text.includes('没挂载成功') && !healthy.text.includes('读不到设置表单'), healthy.text)
+
+  const noSeats = await mountConfig({ slotsService: false }, 220)
+  check('a page without the slot service reports the missing seats in plain words',
+    noSeats.text.includes('界面组件没挂载成功'), noSeats.text)
+  check('the missing-seat report keeps the config page hook count stable',
+    noSeats.hookViolations === 0, String(noSeats.hookViolations))
+
+  const badForms = await mountConfig({ configForms: null })
+  check('a config service with the wrong shape is reported next to the placeholder',
+    badForms.text.includes('读不到设置表单') && badForms.text.includes('配置尚未就绪'), badForms.text)
+}
+
+// ---- Case 34: 朗读播放器关闭被拒时不得冒出未处理的 Promise rejection --------------
+{
+  const rejections = []
+  const onRejection = (reason) => rejections.push(reason && reason.message)
+  process.on('unhandledRejection', onRejection)
+  try {
+    const { doc, win, keydown } = makeDom()
+    const made = makeReact()
+    const plugin = load({ React: made.React, doc, win })
+    const audio = makeFakeReadAloudAudio()
+    // Safari 的 close() 会异步 reject；这里让它真的 reject，检查客户端接不接得住。
+    audio.context.close = async () => { throw new Error('safari close') }
+    win.AudioContext = function () { return audio.context }
+    const remote = {
+      plan: async () => ({ ok: true, value: { seq: 1, voice: 'v', sampleRate: 16000,
+        segments: [{ start: 0, end: 100 }], dispatchBelowMs: 0 } }),
+      synthesize: async function* () { yield { pcm: READ_ALOUD_TEST_PCM } },
+    }
+    const applied = makeCtx({ available: true, readAloud: remote, configForms: makeForms('ctrl+F8', { readAloudHotkey: 'ctrl+F9' }) })
+    plugin.apply(applied.ctx)
+    await wait(120)
+    mountComposer({ made, applied, dom: doc, getPhase: () => null, setPhase: () => {},
+      input: { draft: '', draftRev: 1, phase: 'plain', attachments: [] } })
+    made.render(applied.slots.find((slot) => slot.id === 'voice-hotkey-read-aloud-target').registration.component,
+      { sessionId: 'session-1', messageId: 'msg-1' })
+    await flush()
+    pressKey(keydown, { key: 'F9', ctrlKey: true })
+    await wait(60)
+    pressKey(keydown, { key: 'F9', ctrlKey: true })
+    await wait(80)
+    check('a rejected AudioContext.close() does not surface as an unhandled rejection',
+      rejections.length === 0, JSON.stringify(rejections))
+  } finally {
+    process.removeListener('unhandledRejection', onRejection)
+  }
+}
+
+// ---- Case 35: 形状回退不得认领别的插件的命名空间 --------------------------------
+{
+  // describe() 列的是整个 profile 的命名空间；只按字段形状回退的话，
+  // 本包两个命名空间都缺席时会把别人同形状的配置绑过来并写进别人家里。
+  const foreign = {
+    hotkey: 'ctrl+F8',
+    defaultHotkey: '',
+    autoSend: false,
+    autoSendDelay: 0,
+    autoSendBusy: 'queue',
+    triggerMode: 'toggle',
+    holdMinMs: 200,
+  }
+  const mixed = {
+    get: () => undefined,
+    describe: () => ({
+      subscribe: () => () => {},
+      ensure: async () => {},
+      getSnapshot: () => ({ view: { namespaces: [{ ns: 'include:some-other-plugin', value: foreign }] } }),
+    }),
+  }
+  const { doc, win } = makeDom()
+  const made = makeReact()
+  const plugin = load({ React: made.React, doc, win })
+  const applied = makeCtx({ available: true, configForms: mixed })
+  plugin.apply(applied.ctx)
+  await flush()
+  const entry = rowConfigEntry(applied.slots, 'voice-hotkey')
+  const view = made.render(entry.registration.component, {})
+  const tree = view && typeof view.type === 'function' ? made.render(view.type, view.props) : view
+  check('a same-shaped namespace from another plugin is never claimed',
+    textOf(tree).includes('配置尚未就绪') && !textOf(tree).includes('触发方式'), textOf(tree))
+}
+
+// ---- Case 36: Host 半的三个包 -------------------------------------------------
+{
+  // 客户端代码全靠这几个 Host 半的字段名对齐；以前只测 browser 半，
+  // Host 半写错字段名要等到真机上才会暴露。
+  const carrier = await import(new URL('../index.js', import.meta.url))
+  const voice = await import(new URL('../packages/voice/index.js', import.meta.url))
+  const readAloud = await import(new URL('../packages/read-aloud/index.js', import.meta.url))
+  check('the bundle package declares its own package name',
+    carrier.name === '@shuning0128/dsh-voice-hotkey', carrier.name)
+  check('the bundle package declares no config surface of its own',
+    carrier.Config === undefined, String(carrier.Config))
+  check('voice host half declares its own package name',
+    voice.name === '@shuning0128/dsh-voice-hotkey-voice', voice.name)
+  const voicePkg = JSON.parse(fs.readFileSync(new URL('../packages/voice/package.json', import.meta.url), 'utf8'))
+  check('the voice package is the one that ships the browser half',
+    voicePkg.dsh !== undefined && voicePkg.dsh.client !== undefined, JSON.stringify(voicePkg.dsh))
+  check('each browser half registers under its own package name',
+    JSON.stringify(clientRegistrationIds) === JSON.stringify([voicePkg.name, '@shuning0128/dsh-voice-hotkey-read-aloud']),
+    JSON.stringify(clientRegistrationIds))
+  check('read-aloud host half declares its own package name',
+    readAloud.name === '@shuning0128/dsh-voice-hotkey-read-aloud', readAloud.name)
+  check('every host half exposes a default export with apply',
+    typeof carrier.default.apply === 'function' && typeof voice.default.apply === 'function'
+      && typeof readAloud.default.apply === 'function')
+  const voiceDefaults = voice.Config({}).get()
+  check('voice host half defaults',
+    JSON.stringify(voiceDefaults) === JSON.stringify({
+      hotkey: '',
+      defaultHotkey: '',
+      triggerMode: 'toggle',
+      holdMinMs: 200,
+      silenceAutoStop: false,
+      silenceMs: 2000,
+      autoSend: false,
+      autoSendDelay: 0,
+      autoSendBusy: 'queue',
+    }), JSON.stringify(voiceDefaults))
+  check('voice host half keeps the values it is given',
+    JSON.stringify(voice.Config({ triggerMode: 'hold', silenceMs: 3500 }).get()) === JSON.stringify({
+      hotkey: '',
+      defaultHotkey: '',
+      triggerMode: 'hold',
+      holdMinMs: 200,
+      silenceAutoStop: false,
+      silenceMs: 3500,
+      autoSend: false,
+      autoSendDelay: 0,
+      autoSendBusy: 'queue',
+    }))
+  const readAloudDefaults = readAloud.Config({}).get()
+  check('read-aloud host half only has the two key fields',
+    JSON.stringify(readAloudDefaults) === JSON.stringify({ hotkey: '', defaultHotkey: '' }),
+    JSON.stringify(readAloudDefaults))
+  const rejected = (schema, value) => {
+    try {
+      schema(value)
+      return false
+    } catch {
+      return true
+    }
+  }
+  check('a wrong enum value is rejected by the host schema', rejected(voice.Config, { triggerMode: 'bogus' }))
+  check('a non-numeric duration is rejected by the host schema', rejected(voice.Config, { holdMinMs: 'soon' }))
+}
+
+// ---- Case 37: 播放列表只读事件窗口 ---------------------------------------------
+{
+  // 事件窗口是整段会话的原始事件，插件只读它、不滚会话。这里把各种“不该进列表”
+  // 的事件都塞进去：实时流块、用户消息、纯推理、被中断的回复、工具结果，
+  // 以及同一 (turn, step) 的旧版本。
+  const sessionWindow = {
+    hasMore: true,
+    entries: [
+      { type: 'transient', event: { type: 'assistant/chunk', seq: 3 } },
+      { type: 'event', event: { type: 'user/message', seq: 4, data: { message: { content: [{ type: 'text', text: '问题' }] } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 10, data: { turn: 1, step: 1, message: { id: 'old', content: [{ type: 'text', text: '旧版本' }] } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 12, data: { turn: 1, step: 1, message: { id: 'new', content: [{ type: 'text', text: '新版本的回答' }] } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 14, data: { turn: 1, step: 2, message: { id: 'think', content: [{ type: 'reasoning', text: '想一想' }] } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 18, data: { turn: 2, step: 1, message: { id: 'long', content: [{ type: 'text', text: '第二段回答内容很长很长很长很长很长很长' }] } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 22, data: { turn: 3, step: 1, interrupted: true, message: { id: 'cut', content: [{ type: 'text', text: '被打断的半句' }] } } } },
+      { type: 'event', event: { type: 'tool/result', seq: 26, data: { message: { content: [{ type: 'text', text: '工具输出' }] } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 30, data: { turn: 4, step: 1, message: { id: 'plain', content: '字符串形态的内容' } } } },
+    ],
+  }
+  const retained = []
+  const released = []
+  let olderPages = 0
+  const sessions = {
+    retain: (sessionId) => {
+      const binding = {
+        sessionId,
+        session: { loadOlder: async () => { olderPages += 1 } },
+        eventSource: { getSnapshot: () => sessionWindow },
+      }
+      retained.push(sessionId)
+      return {
+        sessionId,
+        binding,
+        ready: Promise.resolve(binding),
+        release: () => { released.push(sessionId) },
+      }
+    },
+  }
+  const { doc, win } = makeDom()
+  const plugin = load({ React: makeReact().React, doc, win })
+  const applied = makeCtx({ available: true, configForms: makeForms('ctrl+F8'), sessions })
+  plugin.apply(applied.ctx)
+  const first = win.__voiceHotkey.playlist('s1')
+  const second = win.__voiceHotkey.playlist('s1')
+  check('the playlist only keeps finalized assistant text, newest version per step',
+    first.entries.map((entry) => entry.messageId).join(',') === 'new,long,plain',
+    JSON.stringify(first.entries))
+  check('the playlist preview is the first 20 characters',
+    first.entries[1].preview === '第二段回答内容很长很长很长很长很长很长'.slice(0, 20)
+      && first.entries.every((entry) => entry.preview.length <= 20),
+    JSON.stringify(first.entries[1]))
+  check('the playlist reports more history from the event window',
+    first.hasMore === true && first.supported === true, JSON.stringify(first))
+  check('reading the same session twice keeps one reference',
+    retained.length === 1 && second.entries.length === first.entries.length, JSON.stringify(retained))
+  const older = await win.__voiceHotkey.playlistOlder('s1')
+  check('loading older pages goes through the retained session',
+    olderPages === 1 && older.entries.length === first.entries.length, String(olderPages))
+  applied.effects[0]()
+  check('the playlist releases its session reference when the plugin is disposed',
+    released.join(',') === 's1', JSON.stringify(released))
+}
+
+// ---- Case 38: 配置页的播放列表读数（不打开 devtools 也能确认列表是通的）-----------
+{
+  // 配置页没有 composer，会话号由输入区角标登记；这里先挂角标再开配置页，
+  // 走的是桌面端真实的顺序（先有会话，再点详情页）。
+  const sessionWindow = {
+    hasMore: false,
+    entries: [
+      { type: 'event', event: { type: 'assistant/message', seq: 4, data: { turn: 1, step: 1, message: { id: 'a', content: '第一条回答' } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 8, data: { turn: 2, step: 1, message: { id: 'b', content: [{ type: 'text', text: '第二条回答' }] } } } },
+    ],
+  }
+  const sessions = {
+    retain: (sessionId) => {
+      const binding = {
+        sessionId,
+        session: { loadOlder: async () => {} },
+        eventSource: { getSnapshot: () => sessionWindow },
+      }
+      return { sessionId, binding, ready: Promise.resolve(binding), release: () => {} }
+    },
+  }
+  const { doc, win } = makeDom()
+  const made = makeReact()
+  const plugin = load({ React: made.React, doc, win })
+  const applied = makeCtx({ available: true, configForms: makeForms('ctrl+F8'), sessions })
+  plugin.apply(applied.ctx)
+  await flush()
+  const badge = applied.slots.find((slot) => slot.key === 'conversation.input.right').registration.component
+  made.render(badge, { sessionId: 's1', useInput: () => undefined, inputActions: {} })
+  await flush()
+  const renderConfig = () => {
+    const view = made.render(rowConfigComponent(applied.slots, 'voice-hotkey'), {})
+    return view && typeof view.type === 'function' ? made.render(view.type, view.props) : view
+  }
+  renderConfig()
+  await flush()
+  const text = textOf(renderConfig())
+  check('the read-aloud card counts the replies that can be read',
+    text.includes('这个会话可朗读 2 条回复'), text)
+  check('the count is a note, not an alert', !text.includes('⚠ 这个会话可朗读'), text)
+  applied.effects[0]()
+}
+
+// ---- Case 39: 播放列表面板 ------------------------------------------------------
+{
+  // 面板挂在会话工具条的徽标里：展开读一次事件窗口，行点击读那一条，
+  // 打开「连续播放」后从该条一路读到最后；面板内部的热键一律放行。
+  const window1 = {
+    hasMore: true,
+    entries: [
+      { type: 'event', event: { type: 'assistant/message', seq: 10, data: { turn: 1, step: 1, message: { id: 'a1', content: [{ type: 'text', text: '第一条回答' }] } } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 12, data: { turn: 2, step: 1, message: { id: 'a2', content: [{ type: 'text', text: '第二条回答' }] } } } },
+    ],
+  }
+  const plans = []
+  const service = {
+    async plan(request) {
+      plans.push(request)
+      return { ok: true, value: { seq: 1, voice: 'v', sampleRate: 16000, segments: [{ start: 0, end: 40 }], dispatchBelowMs: 0 } }
+    },
+    async *synthesize() {
+      yield { pcm: READ_ALOUD_TEST_PCM }
+    },
+  }
+  const sessions = {
+    retain: (sessionId) => {
+      const binding = { sessionId, session: { loadOlder: async () => {} }, eventSource: { getSnapshot: () => window1 } }
+      return { sessionId, binding, ready: Promise.resolve(binding), release: () => {} }
+    },
+  }
+  const audio = makeFakeReadAloudAudio()
+  const { doc, win, keydown } = makeDom()
+  win.AudioContext = function () { return audio.context }
+  const made = makeReact()
+  const plugin = load({ React: made.React, doc, win })
+  const applied = makeCtx({ available: true, readAloud: service, sessions, configForms: makeForms('ctrl+F8') })
+  plugin.apply(applied.ctx)
+  await wait(80)
+  mountComposer({ made, applied, dom: doc, getPhase: () => null, setPhase: () => {},
+    input: { draft: '', draftRev: 1, phase: 'plain', attachments: [] }, sessionId: 's1' })
+  const badgeEntry = applied.slots.find((slot) => slot.id === 'voice-hotkey-badge')
+  const badgeProps = { sessionId: 's1' }
+  // 输入区只留状态角标：列表入口收敛到右下角的悬浮球。
+  const badgeTree = made.render(badgeEntry.registration.component, badgeProps)
+  check('the toolbar badge is only the status icon', findNode(badgeTree, (node) => node.type === 'button'
+    && (node.props['aria-label'] === '可朗读的回复' || node.props['aria-label'] === '收起可朗读的回复')) === undefined)
+  const toggleOf = (tree) => findNode(tree, (node) => node.type === 'button'
+    && (node.props['aria-label'] === '可朗读的回复' || node.props['aria-label'] === '收起可朗读的回复'))
+  // 悬浮球：不点任何东西也该看得见，点开就是列表面板。
+  const dockEntry = applied.slots.find((slot) => slot.id === 'voice-hotkey-playlist')
+  const closed = made.render(dockEntry.registration.component, {})
+  check('the floating dock is visible without any click', toggleOf(closed) !== undefined)
+  check('the panel starts closed', !textOf(closed).includes('第一条回答'))
+  toggleOf(closed).props.onClick()
+  await flush()
+  const open = made.render(dockEntry.registration.component, {})
+  check('the panel lists readable replies in reading order',
+    textOf(open).includes('1.') && textOf(open).includes('第一条回答') && textOf(open).includes('第二条回答'),
+    textOf(open))
+  check('the panel offers older history while the window has more', textOf(open).includes('加载更早'), textOf(open))
+  const secondRow = findNode(open, (node) => node.type === 'button' && textOf(node).includes('第二条回答'))
+  check('each row is a play button', secondRow !== undefined && typeof secondRow.props.onClick === 'function')
+  secondRow.props.onClick()
+  await wait(80)
+  check('clicking a row reads exactly that reply',
+    plans.length === 1 && plans[0].messageId === 'a2', JSON.stringify(plans))
+  const checkbox = findNode(open, (node) => node.type === 'input' && node.props.type === 'checkbox')
+  check('the panel offers a continuous playback switch', checkbox !== undefined)
+  checkbox.props.onChange({ target: { checked: true } })
+  await flush()
+  const withQueue = made.render(dockEntry.registration.component, {})
+  check('enabling continuous playback explains the per-reply billing',
+    textOf(withQueue).includes('按条计费'), textOf(withQueue))
+  const firstRow = findNode(withQueue, (node) => node.type === 'button' && textOf(node).includes('第一条回答'))
+  firstRow.props.onClick()
+  await wait(160)
+  check('continuous playback queues the rest of the list',
+    plans.length === 3 && plans[1].messageId === 'a1' && plans[2].messageId === 'a2', JSON.stringify(plans))
+  // 面板内部的键鼠事件属于面板本身：不能开启录音、也不该被热键吞掉。
+  const panelNode = {
+    nodeType: 1,
+    parentNode: null,
+    hasAttribute: (name) => name === 'data-voice-hotkey-ui',
+  }
+  const preventedInside = pressKey(keydown, { key: 'F8', ctrlKey: true, target: panelNode })
+  check('hotkeys do not fire from inside the plugin panel', preventedInside === false, String(preventedInside))
+  const preventedOutside = pressKey(keydown, { key: 'F8', ctrlKey: true, target: { nodeType: 1, parentNode: null, hasAttribute: () => false } })
+  check('the same hotkey still fires elsewhere', preventedOutside === true, String(preventedOutside))
+  applied.effects[0]()
+}
+
+// ---- Case 40: 悬浮球的位置记在本地，且永远夹在视口内 ----
+{
+  const { doc, win } = makeDom()
+  win.innerWidth = 1000
+  win.innerHeight = 700
+  const store = new Map()
+  win.localStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+  }
+  const made = makeReact()
+  const plugin = load({ React: made.React, doc, win })
+  const applied = makeCtx({ available: true, configForms: makeForms('mouse4'), win })
+  plugin.apply(applied.ctx)
+  await flush()
+  const dock = win.__voiceHotkeyDock
+  check('the dock clamps a position into the viewport', JSON.stringify(dock.clamp(5000, 5000)) === JSON.stringify({ x: 952, y: 652 }), JSON.stringify(dock.clamp(5000, 5000)))
+  check('the dock keeps a small margin at the top left', JSON.stringify(dock.clamp(-40, -40)) === JSON.stringify({ x: 8, y: 8 }), JSON.stringify(dock.clamp(-40, -40)))
+  dock.write({ x: 300, y: 200 })
+  check('the dock remembers where it was dropped', JSON.stringify(dock.read()) === JSON.stringify({ x: 300, y: 200 }), JSON.stringify(dock.read()))
+  applied.effects[0]()
+}
+
+// ---- Case 41: 两个半的键位解析必须逐项一致 ----
+{
+  const { doc, win } = makeDom()
+  const made = makeReact()
+  const plugin = load({ React: made.React, doc, win })
+  const applied = makeCtx({ available: true, configForms: makeForms('ctrl+F8'), win })
+  plugin.apply(applied.ctx)
+  await flush()
+  const voiceKeys = win.__voiceHotkeyKeys
+  const readKeys = win.__voiceReadAloudKeys
+  const samples = [
+    '', 'ctrl+F8', 'primary+F8', 'ctrl+shift+f8', 'alt+mouse4', 'mouse4', 'middle',
+    'ctrl+left', 'ctrl+right', 'ctrl+shift+1', 'ctrl++', 'ctrl+plus', 'ctrl+?',
+    'num+', 'num1', 'F13', 'ctrl+', 'ctrl+alt+shift+z', 'shift+F8', 'ctrl+space',
+    '鼠标下侧键', '鼠标中键（滚轮）', 'ctrl+鼠标上侧键', 'PgUp', 'ctrl+Del',
+  ]
+  const diffs = []
+  for (const sample of samples) {
+    const a = voiceKeys.parse(sample)
+    const b = readKeys.parse(sample)
+    const shapeA = a.error === undefined ? 'binding:' + (a.binding === null ? 'null' : voiceKeys.display(a.binding)) : 'error:' + a.error
+    const shapeB = b.error === undefined ? 'binding:' + (b.binding === null ? 'null' : readKeys.display(b.binding)) : 'error:' + b.error
+    if (shapeA !== shapeB) diffs.push(sample + ' → ' + shapeA + ' / ' + shapeB)
+  }
+  check('both halves parse every key the same way', diffs.length === 0, JSON.stringify(diffs))
+
+  const events = [
+    ['ctrl+F8', { key: 'F8', code: 'F8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }],
+    ['mouse4', { button: 3, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }],
+    ['ctrl+left', { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }],
+    ['ctrl+shift+1', { key: '!', code: 'Digit1', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }],
+  ]
+  const matchDiffs = []
+  for (const [text, event] of events) {
+    const a = voiceKeys.parse(text)
+    const b = readKeys.parse(text)
+    if (a.error !== undefined || b.error !== undefined) { matchDiffs.push(text + ' unparsable'); continue }
+    const va = voiceKeys.matches(event, a.binding)
+    const rb = readKeys.matches(event, b.binding)
+    if (va !== rb) matchDiffs.push(text + ' → ' + va + ' / ' + rb)
+  }
+  check('both halves match the same physical events', matchDiffs.length === 0, JSON.stringify(matchDiffs))
+  applied.effects[0]()
+}
+
+// 42. 键位写法的两份内联副本必须与 shared/hotkeys.js 逐字一致。
+//     这条守的是「改了源忘了同步」：脚本负责写入，这条负责证明写入发生过。
+{
+  const START = '// >>> shared:hotkeys'
+  const END = '// <<< shared:hotkeys'
+  const readText = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/gu, '\n')
+
+  const sourceLines = readText('../shared/hotkeys.js').split('\n')
+  while (sourceLines.length > 0 && sourceLines[sourceLines.length - 1].trim() === '') sourceLines.pop()
+
+  const blocks = []
+  for (const path of ['../packages/voice/client.js', '../packages/read-aloud/client.js']) {
+    const lines = readText(path).split('\n')
+    const starts = []
+    const ends = []
+    for (const [index, line] of lines.entries()) {
+      const trimmed = line.trim()
+      if (trimmed.startsWith(START)) starts.push(index)
+      else if (trimmed.startsWith(END)) ends.push(index)
+    }
+    const name = path.replace('../packages/', '').replace('/client.js', '')
+    check(`${name} has exactly one shared block`, starts.length === 1 && ends.length === 1, JSON.stringify({ starts, ends }))
+    if (starts.length !== 1 || ends.length !== 1) continue
+    const body = lines
+      .slice(starts[0] + 1, ends[0])
+      .map((line) => (line.startsWith('    ') ? line.slice(4) : line))
+    blocks.push({ name, body })
+  }
+
+  for (const { name, body } of blocks) {
+    const same = body.length === sourceLines.length && body.every((line, index) => line === sourceLines[index])
+    const firstDiff = same ? -1 : body.findIndex((line, index) => line !== sourceLines[index])
+    check(
+      `${name} inlines shared/hotkeys.js verbatim`,
+      same,
+      same ? '' : `first difference at line ${firstDiff + 1}: ${JSON.stringify(body[firstDiff])} / ${JSON.stringify(sourceLines[firstDiff])}`,
+    )
+  }
+}
+
 // 全套跑完，任何组件的 hook 数量都不得在中途变化。
 check('no component ever changed its hook count', HOOK_VIOLATIONS.length === 0, JSON.stringify(HOOK_VIOLATIONS))
 
-console.log(process.exitCode ? 'FAILURES' : 'ALL PASS (cases 1-27)')
+console.log(process.exitCode ? 'FAILURES' : 'ALL PASS (cases 1-42)')

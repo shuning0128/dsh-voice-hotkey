@@ -1,3 +1,7 @@
 - insert:
+    # 两个组件各自是独立的包，所以两行都是「裸包名」行：每行的标题、描述、图标
+    # 来自那个包自己的 package.json 与 locale/，浏览器半也挂在那个包自己的行上。
     - id: voice-hotkey
-      name: '@shuning0128/dsh-voice-hotkey'
+      name: '@shuning0128/dsh-voice-hotkey-voice'
+    - id: voice-read-aloud
+      name: '@shuning0128/dsh-voice-hotkey-read-aloud'

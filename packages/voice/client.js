@@ -1,7 +1,8 @@
 window.__ModuleLoader__.load({
   // 这里必须写字面量：加载器读取 id 时 factory 还没执行，读不到下方的
-  // BUNDLE_CONFIG_KEY 常量；两处必须保持一致。
-  id: '@shuning0128/dsh-voice-hotkey',
+  // BUNDLE_CONFIG_KEY 常量。它等于本包的包名（浏览器半只挂裸包名行），
+  // 而 BUNDLE_CONFIG_KEY 是 bundle 的名字，是另一件事。
+  id: '@shuning0128/dsh-voice-hotkey-voice',
   factory(require) {
     const React = require('react')
     // 外壳提供的设计原子组件（Button/Input）；旧外壳没有暴露这个包时退回原生元素。
@@ -17,6 +18,9 @@ window.__ModuleLoader__.load({
     // 当前写法展示。它不是新装机默认键位（见 PLATFORM_DEFAULT_RAW），别改回带默认键。
     const DEFAULT_HOTKEY = 'primary+F8'
     const ENTRY_IDS = ['voice-hotkey', 'include:voice-hotkey']
+    // 朗读组件的命名空间：插件内互斥要读它已保存的键位，否则两个组件会用
+    // 同一个键同时响应一次按键（两半各自只认自己的绑定，不会互相仲裁）。
+    const READ_ALOUD_ENTRY_IDS = ['voice-read-aloud', 'include:voice-read-aloud']
     // 测试桩件在 Node 里跑，没有全局 navigator；没有就当非 mac，别让加载直接抛错。
     const NAVIGATOR = typeof navigator === 'undefined' ? undefined : navigator
     const IS_MAC = Boolean(NAVIGATOR && (/mac/iu.test(NAVIGATOR.platform || '')
@@ -87,6 +91,7 @@ window.__ModuleLoader__.load({
         getRoot: () => composerRoot(anchorRef.current),
       }
       composerSessions.set(id, record)
+      lastSessionId = id
       if (activeComposerId === undefined || !composerSessions.has(activeComposerId)) activeComposerId = id
       return () => {
         if (composerSessions.get(id) !== record) return
@@ -96,7 +101,9 @@ window.__ModuleLoader__.load({
     }
 
     function noteComposer(id) {
-      if (id !== undefined && composerSessions.has(id)) activeComposerId = id
+      if (id === undefined || !composerSessions.has(id)) return
+      activeComposerId = id
+      lastSessionId = id
     }
 
     function noteComposerActivity(target) {
@@ -819,6 +826,13 @@ window.__ModuleLoader__.load({
       cancelAutoSend(false)
     }
 
+    // >>> shared:hotkeys（由 scripts/sync-shared.mjs 生成，勿手改；改 shared/hotkeys.js）
+    // 键位写法的唯一源：两份浏览器半各自的 client.js 里是它的一份内联副本。
+    // 两个包不能互相 require（宿主只解析冻结模块表），所以只能复制；
+    // 由 scripts/sync-shared.mjs 内联，改动只改这里，再跑 `npm run sync:shared`。
+    //
+    // 依赖外层已定义的同名常量：IS_MAC、IS_WEB、DEFAULT_INPUT。
+    // 只放纯常量与纯函数；不要在这里写 DOM、状态或组件。
     // 打不出可打印字符的键，`event.key` 会报名字（'ArrowUp'、'PageDown'、' '）。
     // 用户可以写全名或短别名。
     const NAMED_KEYS = {
@@ -836,6 +850,7 @@ window.__ModuleLoader__.load({
       enter: 'Enter', return: 'Enter',
       space: ' ',
     }
+    // 键帽上印的就是这些字，照原样显示；方向键用箭头更好认。
     const NAMED_LABELS = {
       ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
       PageUp: 'PgUp', PageDown: 'PgDn', Insert: 'Ins', Delete: 'Del',
@@ -848,7 +863,15 @@ window.__ModuleLoader__.load({
     const SHIFTED = {
       '`': '~', '-': '_', '=': '+', '[': '{', ']': '}', '\\': '|',
       ';': ':', "'": '"', ',': '<', '.': '>', '/': '?',
+      '1': '!', '2': '@', '3': '#', '4': '$', '5': '%',
+      '6': '^', '7': '&', '8': '*', '9': '(', '0': ')',
     }
+    // 反查：手写的 `ctrl+!` 与录制得到的 `ctrl+shift+1` 是同一个键位。
+    // 没有这层，手打 Shift 后的字符会存成「shift 为 false、主键是 !」，
+    // 而真实事件 report 的是 shift+1，永远对不上。
+    const SHIFTED_BASE = Object.fromEntries(
+      Object.entries(SHIFTED).map(([base, shifted]) => [shifted, base]),
+    )
     // 小键盘只能靠 event.code 分辨：NumLock 开着时它报的数字和主键区一样，关着时
     // 又会报 Home/End/方向键，光看 event.key 永远分不开。
     const NUMPAD_KEYS = {
@@ -870,14 +893,17 @@ window.__ModuleLoader__.load({
       NumpadDivide: 'Num/', NumpadDecimal: 'Num.',
       NumpadEnter: 'NumEnter', NumpadEqual: 'Num=', NumpadComma: 'Num,',
     }
-    // 鼠标按键：DOM 的 mousedown 用 button 序号（0 左 1 中 2 右 3 后退 4 前进）。
+    // 鼠标按键：DOM 的 mousedown 用 button 序号（0 左 1 中 2 右 3 下侧 4 上侧）。
     // 留成一张表，以后要加别的输入源（数位板、遥控器）也在这里登记即可。
+    // 左/右键写 mouse1/mouse3：`left`/`right` 留给方向键，否则 ctrl+left 会被
+    // 当成「Ctrl+鼠标左键」，方向键按不动、左键反被吞掉。
     const MOUSE_KEYS = {
       mouse1: 0, mouse2: 1, mouse3: 2, mouse4: 3, mouse5: 4,
       m1: 0, m2: 1,
-      left: 0, middle: 1, right: 2, back: 3, forward: 4,
+      middle: 1, back: 3, forward: 4,
     }
-    const MOUSE_LABELS = { 0: 'Mouse1', 1: 'Mouse2', 2: 'Mouse3', 3: 'Mouse4', 4: 'Mouse5' }
+    // 鼠标键没有印字，界面上一律说中文；键盘按键印着英文，就照原样显示（见 NAMED_LABELS）。
+    const MOUSE_LABELS = { 0: '鼠标左键', 1: '鼠标中键（滚轮）', 2: '鼠标右键', 3: '鼠标下侧键', 4: '鼠标上侧键' }
 
     // 官方快捷键目录（@deepseek-ai/dsh-client-shortcuts）只认 event.code：
     // 主键区 KeyX/DigitX/F1–F24 加一张命名键/符号键表。这里把本插件保存的写法
@@ -909,6 +935,20 @@ window.__ModuleLoader__.load({
       if (binding.alt) modifiers.push('alt')
       if (binding.shift) modifiers.push('shift')
       return { code, modifiers }
+    }
+
+    // 两个键位是否落在同一组按键上：同一份键位在保存与展示时要按这个比较。
+    // 修饰键必须完全一致；主键按存储形态比较——鼠标比 button，小键盘比 code，
+    // 其余比 key。官方目录管不到的组合（鼠标、小键盘、表外符号）也能比。
+    function sameBinding(a, b) {
+      if (!a || !b) return false
+      if (Boolean(a.ctrl) !== Boolean(b.ctrl)) return false
+      if (Boolean(a.meta) !== Boolean(b.meta)) return false
+      if (Boolean(a.alt) !== Boolean(b.alt)) return false
+      if (Boolean(a.shift) !== Boolean(b.shift)) return false
+      if (a.mouse !== undefined || b.mouse !== undefined) return a.mouse === b.mouse
+      if (a.code !== undefined || b.code !== undefined) return a.code === b.code
+      return a.key === b.key
     }
     const FUNCTION_KEY = /^f([1-9]|1[0-2])$/u
     // 反向表：录制按键时要先把浏览器报的 event 变回可保存的写法。
@@ -960,19 +1000,41 @@ window.__ModuleLoader__.load({
      * 'primary' 在 macOS 上是 Command，其余平台是 Control。
      * 返回 `{ binding }` 或 `{ error }` —— error 会原样显示在设置页里。
      */
+    // 界面显示的是中文鼠标名（鼠标下侧键…），配置里也存这一份，
+    // 所以解析时先把它们折回 mouseN；键盘键名保持键帽原文。
+    const CN_MOUSE_NAMES = [
+      ['鼠标中键（滚轮）', 'mouse2'],
+      ['鼠标中键(滚轮)', 'mouse2'],
+      ['鼠标中键', 'mouse2'],
+      ['鼠标左键', 'mouse1'],
+      ['鼠标右键', 'mouse3'],
+      ['鼠标下侧键', 'mouse4'],
+      ['鼠标上侧键', 'mouse5'],
+    ]
+    function foldChineseMouse(text) {
+      let next = text
+      for (const [cn, raw] of CN_MOUSE_NAMES) next = next.split(cn).join(raw)
+      return next
+    }
+
     function parseHotkeyDetailed(text) {
       if (typeof text !== 'string') return { error: '键位必须是文本' }
+      text = foldChineseMouse(text)
       // 空值是有意义的：表示不绑定任何键（所有平台的默认状态）。
       if (text.trim() === '') return { binding: null }
       // 「num+」和主键区「+」本身都带加号，先换成不含分隔符的写法。
-      // 主键区加号可写成 ctrl++ 或 ctrl+plus。
-      const source = text.trim()
+      const squashed = text.trim()
         .replace(/num\+/giu, 'numadd')
         .replace(/num-/giu, 'numsub')
         .replace(/num\*/giu, 'nummul')
         .replace(/num\//giu, 'numdiv')
         .replace(/num\./giu, 'numdot')
-        .replace(/\+\s*$/u, ' plus ')
+      // 末尾只有一个 `+` 是「Ctrl 加什么？」的漏写，不能当成加号键；加号键要写
+      // ctrl++ 或 ctrl+plus（`ctrl++` 与 `ctrl+plus` 在这里都落到 plus）。
+      if (squashed.endsWith('+') && !squashed.endsWith('++')) {
+        return { error: '缺少按键，例如 ' + DEFAULT_INPUT }
+      }
+      const source = squashed.replace(/\+\s*$/u, ' plus ')
       const parts = source.split('+').map((part) => part.trim().toLowerCase()).filter(Boolean)
       if (parts.length === 0) return { error: '键位不能为空' }
       const binding = { key: '', ctrl: false, meta: false, alt: false, shift: false }
@@ -1004,6 +1066,13 @@ window.__ModuleLoader__.load({
       }
       if (binding.key === '' && binding.code === undefined && binding.mouse === undefined) {
         return { error: '缺少按键，例如 ' + DEFAULT_INPUT }
+      }
+      // 手写的 Shift 后字符（`ctrl++`、`ctrl+?`、`ctrl+!`）统一归一成
+      // 「基础键 + shift」，和录制路径同一个基准，否则真机事件永远对不上。
+      const shiftedBase = SHIFTED_BASE[binding.key]
+      if (shiftedBase !== undefined) {
+        binding.key = shiftedBase
+        binding.shift = true
       }
       // 每个键位都必须带 Ctrl / Alt / ⌘：Shift 单独当修饰键只会命中正常打字（Shift+字母、
       // Shift+符号），而裸按功能键或符号键也会和编辑器、浏览器自带行为撞车。
@@ -1068,9 +1137,12 @@ window.__ModuleLoader__.load({
       const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
       return key.toLowerCase() === expected.toLowerCase()
     }
+    // <<< shared:hotkeys
 
     // 必须与文件顶部 __ModuleLoader__.load 的 id 字面量一致（加载器读不到这里）。
     const BUNDLE_CONFIG_KEY = '@shuning0128/dsh-voice-hotkey'
+    // 行级配置页的 key：`<bundle 包名>#<行 id>`，行 id 与 cordis.patch.yml 对齐。
+    const ROW_CONFIG_KEY = BUNDLE_CONFIG_KEY + '#voice-hotkey'
     // DEFAULT_HOTKEY 在本客户端的写法，用于提示文案和错误示例；
     // 它不是一个已绑定的默认键位。
     const DEFAULT_INPUT = IS_MAC ? 'meta+F8' : 'ctrl+F8'
@@ -1078,7 +1150,10 @@ window.__ModuleLoader__.load({
     // 留空表示不绑定（功能停用，但也绝不抢键）。
     const PLATFORM_DEFAULT_RAW = ''
     const resolveRaw = (text) => (typeof text === 'string' && text.trim() !== '' ? text : PLATFORM_DEFAULT_RAW)
-    const SETUP_TEXT = '尚未设置快捷键，语音输入快捷键暂不可用。点击下方输入框录制组合（支持鼠标侧键），或点「手动设置」直接书写键位，然后点击「保存」。'
+    // 启用插件后的一句说明：启用 ≠ 能用，键位要在自己那一行里设。这里只说清去哪设、设哪个，
+    // 不在弹窗里放录制框（弹窗只负责提醒，配置动作统一在行级设置页）。
+    const SETUP_TEXT = '插件已经启用，但语音输入不会随启用就可用——它需要一个自己的键位。进入本插件详情页，点「语音输入快捷键」那一行，录制一个组合（支持鼠标侧键）或点「手动设置」直接写字，保存之后才会响应。'
+    const READ_ALOUD_SETUP_HINT = '朗读键位是另一项，在「语音朗读快捷键」那一行单独设置，与本项互不影响。'
     const PLATFORM_NOTICE = IS_WEB
       ? '当前未绑定快捷键。网页版默认不绑定：浏览器自身占用大量组合键（如 Ctrl+W、Ctrl+T、Ctrl+Tab、F5、F11、F12 等），预置组合极易冲突。如需使用，请录制或手动设置键位并保存。'
       : '当前未绑定快捷键。录制或手动设置键位并保存后即会生效。'
@@ -1088,19 +1163,57 @@ window.__ModuleLoader__.load({
     // 只有插件的浏览器端跑起来它才存在。
     const DEPENDENCY_SERVICE = 'remote.speech'
 
-    // ---- 依赖监测模块 ---------------------------------------------------------
-    // 语音插件能不能用，只由这里判断。界面（红字、红标、启用提示）、快捷键门控
-    // 和诊断都读同一份状态，不再各读各的。
+    // ---- 依赖检测层（独立组件）--------------------------------------------------
+    // 「某个功能能不能用」只由这一层判断：界面（红字、红标、启用提示）、快捷键
+    // 门控和诊断都读同一份结论，组件自己不再各写一份探测。
     //
-    // 判定依据是语音插件挂出来的客户端服务在不在，而不是页面上有没有麦克风按钮：
+    // 接入方式：在下面的探测表里加一行「键名 → 它依赖的远程服务」，然后用
+    // useDependency('键名') 订阅结论、detection.available('键名') 做同步判断。
+    //
+    // 判定依据是依赖方挂出来的客户端服务在不在，而不是页面上有没有按钮：
     // 按钮会随会话视图变化，服务只随插件启停变化。
     // 测试可通过 window.__voiceHotkeyTestOverrides.graceMs 缩短宽限期；正式环境恒为 3 秒。
     const testGraceMs = window.__voiceHotkeyTestOverrides && window.__voiceHotkeyTestOverrides.graceMs
+    const SELF_CHECK_MS
+      = (typeof window !== 'undefined' && window.__voiceHotkeyTestOverrides
+        && typeof window.__voiceHotkeyTestOverrides.selfCheckMs === 'number')
+        ? window.__voiceHotkeyTestOverrides.selfCheckMs
+        : 4000
+
+    const selfCheck = { slots: undefined, forms: undefined }
+    const selfCheckListeners = new Set()
+
+    function setSelfCheck(key, value) {
+      if (selfCheck[key] === value) return
+      selfCheck[key] = value
+      for (const listener of selfCheckListeners) {
+        try { listener() } catch (error) { /* 静默忽略 */ }
+      }
+    }
+
+    function useSelfCheck() {
+      const [, bump] = React.useReducer((value) => value + 1, 0)
+      React.useEffect(() => {
+        selfCheckListeners.add(bump)
+        return () => { selfCheckListeners.delete(bump) }
+      }, [])
+      return selfCheck
+    }
+
+    function selfCheckMessage(state) {
+      if (state.slots === false) return '界面组件没挂载成功，本插件的设置项暂时显示不全。请重启 DeepSeek Harness 后再试。'
+      if (state.forms === false) return '读不到设置表单，暂时无法显示设置项。请重启 DeepSeek Harness 后再试。'
+      return ''
+    }
+
+    // 识别方式说明：不伪造当前状态，只说清楚「谁决定、会不会花钱」。
+    const RECOGNITION_NOTICE = '语音识别在本地还是云端进行、是否按时长计费，由「语音输入」插件自己的设置决定，本页不改变它。使用云端识别会产生费用，由 DeepSeek 账号或 API Key 支付。'
+
     const GRACE_MS = typeof testGraceMs === 'number' && testGraceMs > 0 ? testGraceMs : 3000
-    const POLL_MS = 1500
     const IDLE_STATE = { ready: undefined, settled: false, changes: 0, since: 0, reason: 'probe' }
 
-    function createDependencyMonitor(ctx) {
+    // 单个依赖的检测单元：判定规则统一走 hasService()，别再各写一份。
+    function createDetectionUnit(ctx, serviceName) {
       // ready: undefined = 尚未判定，true = 可用，false = 不可用。
       // settled: 宽限期结束后才置位；置位前界面不报缺失，避免依赖稍后才挂载时闪一下红字。
       const state = { ready: undefined, settled: false, changes: 0, since: 0, reason: 'probe' }
@@ -1108,8 +1221,7 @@ window.__ModuleLoader__.load({
       const emit = () => {
         for (const listener of listeners) listener()
       }
-      // 判定规则统一走 hasVoiceDependency()，别再各写一份。
-      const read = () => hasVoiceDependency(ctx)
+      const read = () => hasService(ctx, serviceName)
       const measure = (reason) => {
         const ready = read()
         if (ready === state.ready) return false
@@ -1121,6 +1233,8 @@ window.__ModuleLoader__.load({
         return true
       }
       return {
+        // 服务事件按名字路由到各自的检测单元（见 createDetectionLayer().start()）。
+        service: serviceName,
         state,
         snapshot: () => state,
         subscribe(listener) {
@@ -1129,44 +1243,303 @@ window.__ModuleLoader__.load({
         },
         // 快捷键这种同步判断直接读服务，不读快照：服务刚挂上就能用，不等下一次采样。
         available: () => read(),
-        start() {
-          measure('probe')
-          // 宽限期：语音客户端可能比本插件晚挂载，这段时间里先不下结论。
+        measure,
+        settleAfter(ms) {
+          // 宽限期：依赖方的客户端可能比本插件晚挂载，这段时间里先不下结论。
           const timer = setTimeout(() => {
             state.settled = true
             measure('probe')
             emit()
-          }, GRACE_MS)
-          // Cordis 在服务挂载/撤下时会发这个事件，是快路径；轮询是兜底，
-          // 因为语音客户端在本插件之后挂载时不一定有我们能收到的事件。
+          }, ms)
+          return () => clearTimeout(timer)
+        },
+      }
+    }
+
+    // 检测层：每项依赖一个检测单元；服务事件监听和轮询由 start() 统一拉起。
+    function createDetectionLayer(ctx) {
+      const units = new Map()
+      for (const [key, service] of Object.entries(DEPENDENCY_PROBES)) {
+        units.set(key, createDetectionUnit(ctx, service))
+      }
+      const unitOf = (key) => {
+        const name = key === undefined ? 'voice' : key
+        return units.get(name)
+      }
+      return {
+        snapshot(key) {
+          const unit = unitOf(key)
+          return unit ? unit.snapshot() : IDLE_STATE
+        },
+        subscribe(key, listener) {
+          const unit = unitOf(key)
+          return unit ? unit.subscribe(listener) : () => {}
+        },
+        // 快捷键这种同步判断直接读服务，不读快照：服务刚挂上就能用，不等下一次采样。
+        available(key) {
+          const unit = unitOf(key)
+          return unit ? unit.available() : false
+        },
+        start() {
+          const disposers = []
+          // Cordis 在服务挂载/撤下时会发这个事件，是快路径；一个共享监听按
+          // 服务名路由到对应的检测单元。轮询是兜底，因为依赖方在本插件
+          // 之后挂载时不一定有我们能收到的事件。
           let off
           try {
             off = ctx.on('internal/service', (name) => {
-              if (name === DEPENDENCY_SERVICE) measure('event')
+              for (const unit of units.values()) {
+                if (unit.service === name) unit.measure('event')
+              }
             })
           } catch (error) {
             off = undefined
           }
-          const poll = setInterval(() => measure('poll'), POLL_MS)
-          // Node-only 的无头测试兜底；浏览器里是空操作。
-          safeUnref(poll)
+          for (const unit of units.values()) {
+            unit.measure('probe')
+            disposers.push(unit.settleAfter(GRACE_MS))
+          }
+          // 补测：外壳恢复窗口、或页面重新可见时才挂上的服务，靠这两个时机再量一次。
+          // 不做定时轮询——服务事件已经覆盖挂载与撤下，轮询只会白白唤醒。
+          const remeasure = () => {
+            for (const unit of units.values()) unit.measure('focus')
+          }
+          const onVisible = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+            remeasure()
+          }
+          if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('focus', remeasure)
+            disposers.push(() => window.removeEventListener('focus', remeasure))
+          }
+          if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', onVisible)
+            disposers.push(() => document.removeEventListener('visibilitychange', onVisible))
+          }
           return () => {
-            clearTimeout(timer)
-            clearInterval(poll)
             if (typeof off === 'function') off()
+            for (const dispose of disposers) dispose()
           }
         },
       }
     }
 
-    // apply() 创建，组件通过 useDependency 订阅同一实例。
-    let monitor
+    // 探测表：新组件要接进检测层，在这里加一行即可，组件只读结论。
+    const DEPENDENCY_PROBES = {
+      voice: DEPENDENCY_SERVICE,
+    }
+
+    // 可选读取，不形成硬注入等待；未挂载（或读不了）时返回 false 而不是抛错。
+    function hasService(ctx, serviceName) {
+      try {
+        return ctx.get(serviceName) !== undefined
+      } catch (error) {
+        return false
+      }
+    }
+
+    // apply() 创建，组件通过 useDependency(key) 订阅同一实例。
+    let detection
     // apply() 写入，供弹窗查询语音插件的安装/启用状态（拿不到时静默降级）。
     let appCtx
-    function useDependency() {
+    function useDependency(key) {
       const [, bump] = React.useReducer((x) => x + 1, 0)
-      React.useEffect(() => (monitor ? monitor.subscribe(bump) : undefined), [])
-      return monitor ? monitor.state : IDLE_STATE
+      React.useEffect(() => (detection ? detection.subscribe(key, bump) : undefined), [key])
+      return detection ? detection.snapshot(key) : IDLE_STATE
+    }
+
+    // ---- 可朗读回复列表（只读） ---------------------------------------------
+    // 数据来自会话已经在内存里的事件窗口：不滚会话、不重新拉历史，也不产生
+    // 朗读费用（只有真正合成时才按条计费）。
+    const PLAYLIST_SOURCE = 'voiceHotkey'
+    const PLAYLIST_PREVIEW_CHARS = 20
+    let playlistRef = null
+    let lastSessionId
+
+    function currentSessionId() {
+      const record = currentComposer()
+      return record === undefined ? undefined : record.id
+    }
+
+    function playlistSessions() {
+      if (!appCtx || typeof appCtx.get !== 'function') return undefined
+      try {
+        return appCtx.get('sessions')
+      } catch (error) {
+        return undefined
+      }
+    }
+
+    function assistantText(message) {
+      if (!message || typeof message !== 'object') return ''
+      if (typeof message.content === 'string') return message.content.replace(/\s+/gu, ' ').trim()
+      if (!Array.isArray(message.content)) return ''
+      const parts = []
+      for (const part of message.content) {
+        if (part && part.type === 'text' && typeof part.text === 'string') parts.push(part.text)
+      }
+      return parts.join(' ').replace(/\s+/gu, ' ').trim()
+    }
+
+    // 只收已定稿、有可见文字的助手回复；同一步里被重写的旧版本只留 seq 最大的。
+    function playlistFromWindow(snapshot) {
+      const entries = []
+      if (!snapshot || !Array.isArray(snapshot.entries)) return entries
+      const newest = new Map()
+      for (const row of snapshot.entries) {
+        if (!row || row.type !== 'event') continue
+        const event = row.event
+        if (!event || event.type !== 'assistant/message') continue
+        const data = event.data
+        if (!data || data.interrupted === true) continue
+        const id = data.message && data.message.id
+        const text = assistantText(data.message)
+        if (typeof id !== 'string' || id === '' || text === '') continue
+        const key = String(data.turn) + '/' + String(data.step)
+        const seq = typeof event.seq === 'number' ? event.seq : 0
+        const previous = newest.get(key)
+        if (previous !== undefined && previous.seq > seq) continue
+        newest.set(key, { messageId: id, seq, preview: text.slice(0, PLAYLIST_PREVIEW_CHARS) })
+      }
+      for (const entry of newest.values()) entries.push(entry)
+      entries.sort((left, right) => left.seq - right.seq)
+      return entries
+    }
+
+    // 一个会话只保留一个引用：窗口是整段会话的，没必要重复登记。
+    function playlistBinding(sessionId) {
+      if (playlistRef !== null && playlistRef.sessionId === sessionId) return playlistRef.binding
+      releasePlaylist()
+      const sessions = playlistSessions()
+      if (!sessions || typeof sessions.retain !== 'function') return undefined
+      let reference
+      try {
+        reference = sessions.retain(sessionId, { source: PLAYLIST_SOURCE })
+      } catch (error) {
+        return undefined
+      }
+      const binding = reference && reference.binding
+      if (!binding) {
+        if (reference && typeof reference.release === 'function') reference.release()
+        return undefined
+      }
+      playlistRef = { sessionId, reference, binding }
+      return binding
+    }
+
+    function playlistWindow(binding) {
+      try {
+        const snapshot = binding.eventSource.getSnapshot()
+        return snapshot && Array.isArray(snapshot.entries) ? snapshot : undefined
+      } catch (error) {
+        return undefined
+      }
+    }
+
+    function readAloudPlaylist(sessionId) {
+      // 配置页与悬浮球里没有输入框登记，退回最近一次见过的会话号。
+      const active = currentSessionId() === undefined ? lastSessionId : currentSessionId()
+      const target = sessionId === undefined ? active : sessionId
+      if (typeof target !== 'string' || target === '') {
+        return { sessionId: '', supported: false, entries: [], hasMore: false }
+      }
+      let binding = playlistBinding(target)
+      let snapshot = binding === undefined ? undefined : playlistWindow(binding)
+      if (binding !== undefined && snapshot === undefined) {
+        // 会话刚打开时窗口可能还没就位：重新登记一次，仍读不到就算不支持。
+        releasePlaylist()
+        binding = playlistBinding(target)
+        snapshot = binding === undefined ? undefined : playlistWindow(binding)
+      }
+      if (snapshot === undefined) {
+        return { sessionId: target, supported: false, entries: [], hasMore: false }
+      }
+      return {
+        sessionId: target,
+        supported: true,
+        entries: playlistFromWindow(snapshot),
+        hasMore: snapshot.hasMore === true,
+      }
+    }
+
+    async function loadOlderPlaylist(sessionId) {
+      const active = currentSessionId() === undefined ? lastSessionId : currentSessionId()
+      const target = sessionId === undefined ? active : sessionId
+      const binding = typeof target === 'string' && target !== '' ? playlistBinding(target) : undefined
+      if (binding !== undefined && binding.session && typeof binding.session.loadOlder === 'function') {
+        try {
+          await binding.session.loadOlder()
+        } catch (error) {
+          /* 历史拉不动时保持当前列表 */
+        }
+      }
+      return readAloudPlaylist(target)
+    }
+
+    function releasePlaylist() {
+      if (playlistRef === null) return
+      const { reference } = playlistRef
+      playlistRef = null
+      if (reference && typeof reference.release === 'function') {
+        try {
+          reference.release()
+        } catch (error) {
+          /* 已释放过 */
+        }
+      }
+    }
+
+    // 配置页的读数：桌面端没有 devtools，用一行字证明列表是通的。
+    const IDLE_PLAYLIST_READOUT = { status: 'idle', count: 0, hasMore: false }
+    let playlistReadout = IDLE_PLAYLIST_READOUT
+    const playlistReadoutListeners = new Set()
+    function setPlaylistReadout(next) {
+      if (playlistReadout.status === next.status
+        && playlistReadout.count === next.count
+        && playlistReadout.hasMore === next.hasMore) return
+      playlistReadout = next
+      for (const listener of playlistReadoutListeners) listener()
+    }
+    function usePlaylistReadout() {
+      const [, bump] = React.useReducer((x) => x + 1, 0)
+      React.useEffect(() => {
+        playlistReadoutListeners.add(bump)
+        return () => playlistReadoutListeners.delete(bump)
+      }, [])
+      return playlistReadout
+    }
+    function refreshPlaylistReadout() {
+      const sessionId = currentSessionId() === undefined ? lastSessionId : currentSessionId()
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        setPlaylistReadout({ status: 'none', count: 0, hasMore: false })
+        return
+      }
+      const list = readAloudPlaylist(sessionId)
+      setPlaylistReadout({
+        status: list.supported ? 'ok' : 'unsupported',
+        count: list.entries.length,
+        hasMore: list.hasMore,
+      })
+    }
+    function playlistReadoutText(readout) {
+      if (readout.status === 'ok' && readout.count > 0) {
+        return '这个会话可朗读 ' + readout.count + ' 条回复' + (readout.hasMore ? '（更早的历史还没读进来）。' : '。')
+      }
+      if (readout.status === 'ok') return '这个会话里还没有可朗读的回复。'
+      if (readout.status === 'unsupported') return '读不到会话历史，列表功能在当前版本不可用。'
+      if (readout.status === 'none') return '打开一个会话后，这里会显示可朗读的条数。'
+      return ''
+    }
+
+    // 浮层里的点击与按键不归插件管：否则侧键热键会在面板里开始录音。
+    const UI_ATTR = 'data-voice-hotkey-ui'
+    function insideOwnUi(target) {
+      let node = target
+      while (node && node.nodeType === 1) {
+        if (typeof node.hasAttribute === 'function' && node.hasAttribute(UI_ATTR)) return true
+        node = node.parentNode
+      }
+      return false
     }
 
     // 快捷键按下但语音插件不在时，往输入框下面说一句话；几秒后自己消失。
@@ -1271,6 +1644,45 @@ window.__ModuleLoader__.load({
         return () => conflictListeners.delete(bump)
       }, [])
       return conflictText
+    }
+
+    // 当前生效的语音键位（configForms 的 pull() 维护）：诊断与「是否已绑定」
+    // 的提示要读它；拿不到（未绑定/写法无效）就是 null。
+    let micBindingLive = null
+
+    // 朗读组件已保存的键位：只用于插件内互斥的保存校验与提示。读不到
+    // （组件停用、还没绑定、写法无效）就是 null，此时不拦。
+    function readAloudBindingOf(forms) {
+      if (!forms || typeof forms.describe !== 'function') return null
+      let namespaces = []
+      try {
+        const view = forms.describe().getSnapshot().view
+        namespaces = (view && view.namespaces) || []
+      } catch (error) {
+        return null
+      }
+      let ns
+      for (const id of READ_ALOUD_ENTRY_IDS) {
+        for (const row of namespaces) {
+          if (row && row.ns === id) {
+            ns = id
+            break
+          }
+        }
+      }
+      if (ns === undefined) {
+        // 形状兜底：朗读命名空间没有 autoSend，语音的必有（见 AGENTS.md）。
+        const candidates = namespaces.filter((row) => row && row.value && typeof row.value === 'object'
+          && 'hotkey' in row.value && 'defaultHotkey' in row.value && !('autoSend' in row.value)
+          && !ENTRY_IDS.includes(row.ns))
+        if (candidates.length !== 1) return null
+        ns = candidates[0].ns
+      }
+      const row = namespaces.find((item) => item && item.ns === ns)
+      const text = resolveRaw(row && row.value ? row.value.hotkey : undefined)
+      if (text === '') return null
+      const parsed = parseHotkey(text)
+      return parsed === undefined ? null : parsed
     }
 
     function officialConflictLabels(ids) {
@@ -1416,14 +1828,6 @@ window.__ModuleLoader__.load({
       }, [active, tick])
       return state
     }
-    // 可选读取，不形成硬注入等待；未挂载时返回 false 而不是抛错。
-    function hasVoiceDependency(ctx) {
-      try {
-        return ctx.get(DEPENDENCY_SERVICE) !== undefined
-      } catch (error) {
-        return false
-      }
-    }
     const DANGER = 'var(--dsw-alias-state-error-primary, #e5484d)'
     const DEPENDENCY_LABEL = '@deepseek-ai/dsh-experimental-voice-input-bundle'
     const MISSING_TEXT = '语音插件未启用，本插件已停用。请在插件列表中启用「语音输入」。'
@@ -1471,8 +1875,8 @@ window.__ModuleLoader__.load({
       return text === DEFAULT_HOTKEY ? DEFAULT_INPUT : text
     }
 
-    /** 由 `plugins.bundle.config` 直接渲染在插件详情页上。 */
-    function ConfigView() {
+    /** 由 `plugins.row.config` 渲染在「语音输入快捷键」那一行的详情页上。 */
+    function VoiceRowConfigView() {
       return React.createElement(ConfigPage)
     }
 
@@ -1481,7 +1885,10 @@ window.__ModuleLoader__.load({
     // 共用同一套尺寸，改版时只改一处。
 
     // 控件统一宽度、内容居中；单位与「?」各占固定槽位（没有就放空槽），保证每行的下拉框垂直齐头。
-    const CTRL_STYLE = { width: '140px', height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box', textAlign: 'center' }
+    // textAlignLast 让 select 的已选项在 Chromium 里也居中（只写 textAlign 时某些版本仍靠左）。
+    // 宽度只在这里改一次：键位框、下拉框、秒数框都读它，窄窗口下才不会把键位行挤成两行。
+    const CONTROL_WIDTH = '120px'
+    const CTRL_STYLE = { width: CONTROL_WIDTH, height: '30px', padding: '4px 8px', borderRadius: '6px', boxSizing: 'border-box', textAlign: 'center', textAlignLast: 'center' }
     // Linear 风格：一张卡片放多行，每行「标题在左、控件在右」；
     // 开关用「开启/关闭」下拉框；功能关闭时子选项保留显示但置灰禁用。
     const CARD_STYLE = {
@@ -1494,6 +1901,26 @@ window.__ModuleLoader__.load({
     const ROW_SEPARATOR_STYLE = { height: '1px', margin: '0 14px', background: 'var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.25))' }
 
     // 状态区里的动作改成下划线文字链接（设为默认/恢复默认/清空），保存仍是不换行的按钮。
+    // 提示行：保存结果、依赖缺失与自检共用；只有坏消息借 role=alert 与错误色。
+    function statusLine(text, bad, margin) {
+      return React.createElement('p', {
+        role: bad === true ? 'alert' : 'status',
+        style: { margin: margin || '8px 0 0', color: bad === true ? DANGER : undefined },
+      }, text)
+    }
+
+    // 一行说明（不是错误、也不报警）：贴着设置行显示，读起来像注解。
+    function noteBlock(text, key) {
+      return React.createElement('p', {
+        key,
+        role: 'note',
+        style: {
+          margin: '2px 0 0', fontSize: '12px', lineHeight: 1.6,
+          color: 'var(--dsw-alias-label-tertiary, #9aa0a6)',
+        },
+      }, text)
+    }
+
     function textLink(label, onClick, disabled) {
       return React.createElement('button', {
         type: 'button', onClick, disabled: Boolean(disabled),
@@ -1584,17 +2011,27 @@ window.__ModuleLoader__.load({
     // 键位编辑的状态与四种写配置的动作。所有 hook 在函数顶部无条件调用：
     // 调用方无条件调用本函数，配置页的 hook 数量就与表单是否存在无关。
     // mutate 由调用方传入，两处不再各写一份相同的写配置封装。
-    function useHotkeyEditor(snap, setState, mutate) {
-      const raw = resolveRaw(snap && snap.value ? snap.value.hotkey : undefined)
+    // paths 指明读写哪两个字段（键位与「恢复默认」值），fieldLabel 是录制框的无障碍名。
+    // collidesWith(binding) 返回非空文案表示与另一功能撞键：只有「保存」拦截；
+    // 「恢复默认」是明确的回退动作，与官方目录冲突同一哲学——照常执行，
+    // 由持续提示行说明问题，不在这里拦。
+    function useHotkeyEditor(snap, setState, mutate, paths, collidesWith) {
+      const fieldLabel = paths.fieldLabel || '快捷键录制框'
+      const raw = resolveRaw(snap && snap.value ? snap.value[paths.value] : undefined)
       // 「设为默认」把当前键位记进配置里的 defaultHotkey；「恢复默认」读它。
       // 新安装没有这个值，所以初始仍然是未绑定。
-      const savedDefault = snap && snap.value && typeof snap.value.defaultHotkey === 'string'
-        ? snap.value.defaultHotkey
+      const savedDefault = snap && snap.value && typeof snap.value[paths.default] === 'string'
+        ? snap.value[paths.default]
         : ''
       // 默认键位按同一套写法显示（mouse4 → Mouse4），存的是原始字符串。
       const savedDefaultBinding = friendlyText(savedDefault) === DEFAULT_INPUT ? parseHotkey(DEFAULT_HOTKEY) : parseHotkey(savedDefault)
       const defaultLabel = savedDefault === '' ? '' : (savedDefaultBinding ? displayHotkey(savedDefaultBinding) : savedDefault)
-      const current = friendlyText(raw)
+      // 输入框里显示「用户看得懂的那一份」：中文鼠标名、Ctrl+F8 这种；存进配置的
+      // 也是同一份（解析器认得中文），避免出现「输入框 mouse4 / 当前生效 鼠标下侧键」。
+      const parsedSaved = parseHotkey(raw)
+      const current = parsedSaved === null || parsedSaved === undefined
+        ? friendlyText(raw)
+        : displayHotkey(parsedSaved)
       const effective = parseHotkey(raw)
       const [text, setText] = React.useState(current)
       const [recording, setRecording] = React.useState(false)
@@ -1610,7 +2047,9 @@ window.__ModuleLoader__.load({
             setState('无法使用：' + parsed.error, true)
             return
           }
-          setText(eventRaw)
+          // 输入框里直接放「用户看得懂的那一份」：录到的 mouse4 立刻显示成「鼠标下侧键」，
+          // 与「当前生效」和存进配置的值同一个写法。
+          setText(displayHotkey(parsed.binding))
           setState('已记下 ' + displayHotkey(parsed.binding) + '，点「保存」生效。')
           // 记下一个合法组合就停止录制，否则 Tab/Enter 也会被当成按键吞掉，
           // 用户没法用键盘走到「保存」。
@@ -1670,9 +2109,18 @@ window.__ModuleLoader__.load({
           setState(official.message, true)
           return
         }
+        // 保存前与已保存的键位比对，撞键就拒绝；
+        // 否则按一次两个功能同时响应。撞键时拒绝保存并说明原因。
+        const clash = collidesWith ? collidesWith(parsed.binding) : ''
+        if (clash !== '') {
+          setState(clash, true)
+          return
+        }
         setState('保存中…')
         try {
-          const ok = await mutate([{ op: 'set', path: ['hotkey'], value: text }])
+          const stored = parsed.binding === null ? '' : displayHotkey(parsed.binding)
+          const ok = await mutate([{ op: 'set', path: [paths.value], value: stored }])
+          if (ok) setText(stored)
           setState(ok
             ? (official.checked ? '已保存，立即生效。' : '已保存，立即生效；当前无法检查官方快捷键目录。')
             : '保存失败，请重试。', !ok)
@@ -1691,8 +2139,9 @@ window.__ModuleLoader__.load({
         }
         setState('保存中…')
         try {
-          const ok = await mutate([{ op: 'set', path: ['hotkey'], value }])
-          if (ok) setText(value === '' ? '' : friendlyText(value))
+          const stored = parsed.binding === null ? '' : displayHotkey(parsed.binding)
+          const ok = await mutate([{ op: 'set', path: [paths.value], value: stored }])
+          if (ok) setText(value === '' ? '' : stored)
           setState(ok
             ? (value === '' ? '已清空：无默认键位，当前未绑定。' : '已恢复默认键位，立即生效。' + officialNote)
             : '保存失败，请重试。', !ok)
@@ -1713,7 +2162,8 @@ window.__ModuleLoader__.load({
         }
         setState('保存中…')
         try {
-          const ok = await mutate([{ op: 'set', path: ['defaultHotkey'], value: text }])
+          const stored = parsed.binding === null ? '' : displayHotkey(parsed.binding)
+          const ok = await mutate([{ op: 'set', path: [paths.default], value: stored }])
           setState(ok ? '已设为默认键位；「恢复默认」会回到它。' : '保存失败，请重试。', !ok)
         } catch (error) {
           setState('保存失败，请重试。', true)
@@ -1723,7 +2173,7 @@ window.__ModuleLoader__.load({
       const clear = async () => {
         setState('保存中…')
         try {
-          const ok = await mutate([{ op: 'set', path: ['hotkey'], value: '' }])
+          const ok = await mutate([{ op: 'set', path: [paths.value], value: '' }])
           if (ok) setText('')
           setState(ok ? '已清空：当前未绑定。' : '保存失败，请重试。', !ok)
         } catch (error) {
@@ -1741,7 +2191,7 @@ window.__ModuleLoader__.load({
       const inputProps = {
         value: text,
         readOnly: !manual,
-        'aria-label': '快捷键录制框',
+        'aria-label': fieldLabel,
         // 手动设置：每次键入都过一遍解析，格式错了立刻说，不等到保存。
         onChange: manual
           ? (event) => {
@@ -1769,11 +2219,11 @@ window.__ModuleLoader__.load({
         'aria-invalid': restriction !== '' ? true : undefined,
       }
       // 键位框直接用原生 input：Primitives.Input 自带的内边距会盖掉 width，撑得比下面的
-      // 下拉框宽。这里与下拉框同一套几何（140px、border-box、内容居中），上下齐头。
+      // 下拉框宽。这里与下拉框同一套几何（CONTROL_WIDTH、border-box、内容居中），上下齐头。
       const input = React.createElement('input', {
         ...inputProps,
         style: {
-          width: '140px', height: '30px', padding: '4px 8px', borderRadius: '6px',
+          width: CONTROL_WIDTH, height: '30px', padding: '4px 8px', borderRadius: '6px',
           boxSizing: 'border-box', textAlign: 'center', fontFamily: 'monospace',
           cursor: manual ? 'text' : 'pointer',
           border: '1px solid var(--dsh-border, #555)',
@@ -1782,7 +2232,7 @@ window.__ModuleLoader__.load({
         },
       })
       return {
-        raw, text, setRecording, manual, setManual,
+        raw, text, setRecording, recording, manual, setManual,
         effective, defaultLabel, restriction, draftInvalid,
         input, save, reset, setAsDefault, clear,
       }
@@ -1845,7 +2295,7 @@ window.__ModuleLoader__.load({
         onKeyDown: (event) => {
           if (event.key === 'Enter') commit()
         },
-        style: { ...CTRL_STYLE, width: '96px' },
+        style: CTRL_STYLE,
       })
       // 「手动设置 / 选择档位」：与键位行的「手动设置」共用 hintButton，
       // 字号、下划线、配色与占位都保持一致。
@@ -1886,8 +2336,8 @@ window.__ModuleLoader__.load({
             '键位由修饰键 + 一个按键组成，必须包含 Ctrl、Alt 或 ⌘；Shift 只能作为附加修饰键。',
             '可用 F1–F12、字母、数字、符号键、方向键、Home/End、PgUp/PgDn、Ins/Del、Space、Tab、Enter。',
             '小键盘用 num1–num0、num+、num-、num*、num/、num.、numenter、numequal、numcomma；与主键区互不影响。',
-            '鼠标用 mouse1–mouse5。侧键 mouse4/mouse5 可单按；桌面版右键 mouse3 可单按；左/中键和网页版右键必须配修饰键。',
-            '网页版的 Mouse4/Mouse5 可能被浏览器当作后退/前进，页面脚本无法可靠拦截；需要单按侧键时请用桌面版。',
+            '鼠标写 mouse1–mouse5，依次是左键、中键、右键、下侧键、上侧键。两个侧键可单按；桌面版右键可单按；左/中键和网页版右键必须配修饰键。',
+            '网页版的两个侧键可能被浏览器当作后退/前进，页面脚本无法可靠拦截；需要单按侧键时请用桌面版。',
             '保存前会读取官方快捷键目录：命令冲突、系统/浏览器保留、网页不支持或缺少修饰键都会拒绝保存；服务不可用时允许保存，但会提示没有检查。',
           ],
         },
@@ -1948,7 +2398,7 @@ window.__ModuleLoader__.load({
 
     function ConfigPage() {
       const form = useSharedForm()
-      const dep = useDependency()
+      const dep = useDependency('voice')
       const conflict = useConflictText()
       let snap
       try { snap = form ? form.getSnapshot() : undefined } catch (error) { snap = undefined }
@@ -1982,7 +2432,21 @@ window.__ModuleLoader__.load({
       // 所有 hook 必须在下面这个提前返回之前无条件执行：form 从有到无（热重载、
       // 配置命名空间切换）或从无到有都会让 hook 数量变化，真实 React 在 hook 数量
       // 前后不一致时直接抛错，配置页会白屏。自定义 hook 同样只在这里无条件调用。
-      const editor = useHotkeyEditor(snap, setState, mutate)
+      // 语音键位编辑器：字段指向 hotkey/defaultHotkey。
+      // 插件内互斥：朗读是独立组件、独立浏览器半，同一个键会被两半同时响应，
+      // 所以保存时按朗读已保存的键位拦一下（运行时不仲裁，只在保存时挡）。
+      const collidesWith = (candidate) => {
+        if (candidate === null) return ''
+        const other = readAloudBindingOf(shellConfigForms)
+        return other !== null && sameBinding(candidate, other)
+          ? '无法保存：这个组合已配给朗读键位，请换一个键。'
+          : ''
+      }
+      const editor = useHotkeyEditor(snap, setState, mutate, {
+        value: 'hotkey',
+        default: 'defaultHotkey',
+        fieldLabel: '快捷键录制框',
+      }, collidesWith)
       const delay = useSecondsField({
         savedMs: clampMs((snap && snap.value ? snap.value.autoSendDelay : 0) * 1000, 0, MAX_AUTO_SEND_DELAY * 1000),
         saveMs: (ms) => setAutoSendOptions('autoSendDelay', ms / 1000),
@@ -2022,7 +2486,28 @@ window.__ModuleLoader__.load({
       // 弹窗的开关与焦点管理也必须在提前返回之前：它的 hook 数同样要恒定。
       const closeHelp = () => setHelpSection(null)
       useModalDialog(helpSection !== null, closeHelp, helpRef)
-      if (!form) return React.createElement('p', null, '配置尚未就绪，请稍后刷新。')
+      // 自检的结论与文案也在提前返回之前算好：两条返回路径都要能说出原因。
+      const checkState = useSelfCheck()
+      const selfCheckText = selfCheckMessage(checkState)
+      // 朗读卡的读数：读的是会话事件窗口，不是当前页面能不能朗读。
+      const playlistReadout = usePlaylistReadout()
+      const playlistNoteText = playlistReadoutText(playlistReadout)
+      React.useEffect(() => {
+        refreshPlaylistReadout()
+        const redraw = () => refreshPlaylistReadout()
+        window.addEventListener('focus', redraw)
+        return () => {
+          window.removeEventListener('focus', redraw)
+          releasePlaylist()
+        }
+      }, [])
+      if (!form) {
+        return React.createElement('div', null,
+          selfCheckText === ''
+            ? null
+            : React.createElement('p', { role: 'alert', style: { margin: '0 0 8px', color: DANGER, fontSize: '13px', lineHeight: 1.6 } }, selfCheckText),
+          React.createElement('p', null, '配置尚未就绪，请稍后刷新。'))
+      }
       const {
         raw, text, setRecording, manual, setManual,
         effective, defaultLabel, restriction, draftInvalid,
@@ -2035,6 +2520,12 @@ window.__ModuleLoader__.load({
       const silenceOn = Boolean(snap && snap.value && snap.value.silenceAutoStop === true)
       const trigger = snap && snap.value && snap.value.triggerMode === 'hold' ? 'hold' : 'toggle'
       const recordingRows = []
+      if (typeof editor.recording === 'boolean') {
+        // 录制提示贴着键位行：状态行在页面最下面，录制时看不到。
+        recordingRows.push(noteBlock(editor.recording
+          ? '正在录制：按一下要用的组合即记下；按 Esc 取消本次录制。'
+          : '点击键位框即可录制，支持鼠标侧键；也可以点「手动设置」直接书写。', 'keys-recording'))
+      }
       const addRow = (element) => {
         // 行与行之间用细分隔线；提示文字跟在自己那行后面，不参与分隔。
         if (recordingRows.length > 0) {
@@ -2048,68 +2539,31 @@ window.__ModuleLoader__.load({
       // 键位行：网格三列「标题 1fr | 状态 auto | 控件 1fr」。
       // 状态列贴左 + 右边留 24px 空隙，不与右侧「手动设置」挤在一处；
       // 键位框与下方下拉框同列同宽，「保存」固定 42px 落在 42px 单位槽的位置（上下左齐头）。
-      const keysHelp = React.createElement('button', {
-        type: 'button',
-        'aria-label': '键位设置说明',
-        title: '键位设置说明',
-        onClick: () => setHelpSection('keys'),
-        style: {
-          width: '22px', height: '22px', padding: 0,
-          borderRadius: '50%', cursor: 'pointer', lineHeight: 1,
-          border: '1px solid ' + (restriction !== '' ? DANGER : 'var(--dsh-border, #555)'),
-          background: 'transparent',
-          color: restriction !== '' ? DANGER : 'var(--dsw-alias-label-secondary, #a3a3a3)',
-        },
-      }, '?')
+      const keysHelp = keyHelpButton(() => setHelpSection('keys'), restriction !== '')
       const saveDisabled = restriction !== '' || text.trim() === '' || draftInvalid
-      const saveButton = Primitives.Button
-        ? React.createElement(Primitives.Button, {
-          variant: 'outline', size: 'md', onClick: save, disabled: Boolean(saveDisabled),
-          style: { width: '42px', padding: '6px 0', marginRight: 0, boxSizing: 'border-box', textAlign: 'center', opacity: saveDisabled ? 0.5 : undefined },
-        }, '保存')
-        : React.createElement('button', {
-          type: 'button', onClick: save, disabled: Boolean(saveDisabled),
-          style: {
-            width: '42px', padding: '6px 0', boxSizing: 'border-box', textAlign: 'center',
-            borderRadius: '6px', border: '1px solid var(--dsh-border, #555)',
-            background: 'transparent', color: 'inherit',
-            cursor: saveDisabled ? 'not-allowed' : 'pointer', opacity: saveDisabled ? 0.5 : undefined,
-          },
-        }, '保存')
-      addRow(React.createElement('div', {
-        key: 'row-keys',
-        style: {
-          display: 'flex', flexWrap: 'wrap', alignItems: 'center',
-          rowGap: '8px', columnGap: '12px', padding: '10px 14px',
+      addRow(keyRow({
+        row: 'voice-keys',
+        title: '键位设置',
+        defaultLabel,
+        setAsDefault,
+        setAsDefaultDisabled: restriction !== '' || draftInvalid,
+        reset,
+        clear,
+        effective,
+        effectiveText: effective ? displayHotkey(effective) : (raw.trim() === '' ? '未绑定' : '(无效)'),
+        manualLabel: manual ? '回到录制' : '手动设置',
+        onToggleManual: () => {
+          const next = !manual
+          setManual(next)
+          setRecording(false)
+          setState(next
+            ? '已切换为手动设置：直接输入键位写法，点「保存」生效。'
+            : '已切回录制：点击输入框后按下所需组合。')
         },
-      },
-        React.createElement('span', { style: TITLE_MAIN }, '键位设置'),
-        React.createElement('span', {
-          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', rowGap: '4px', columnGap: '4px', fontSize: '13px', opacity: 0.85, marginLeft: 'auto', marginRight: '24px' },
-        },
-          '默认键位：',
-          React.createElement('code', null, defaultLabel === '' ? '未设置' : defaultLabel),
-          textLink('设为默认', setAsDefault, restriction !== '' || draftInvalid),
-          textLink('恢复默认', reset),
-          React.createElement('span', { style: { marginLeft: '16px' } }, '当前生效：'),
-          React.createElement('code', {
-            style: effective ? { color: 'var(--dsw-alias-label-success, #3fb950)' } : undefined,
-          }, effective ? displayHotkey(effective) : (raw.trim() === '' ? '未绑定（已停用）' : '(无效)')),
-          textLink('清空', clear)),
-        React.createElement('div', {
-          style: { display: 'flex', alignItems: 'center', flexWrap: 'nowrap', columnGap: '10px', whiteSpace: 'nowrap', minWidth: 0 },
-        },
-          hintButton(manual ? '回到录制' : '手动设置', () => {
-            const next = !manual
-            setManual(next)
-            setRecording(false)
-            setState(next
-              ? '已切换为手动设置：直接输入键位写法，点「保存」生效。'
-              : '已切回录制：点击输入框后按下所需组合。')
-          }, 'brand'),
-          input,
-          saveButton,
-          helpSlot(keysHelp))))
+        input,
+        saveButton: keySaveButton(save, saveDisabled),
+        help: keysHelp,
+      }))
       // 除键位行外，其余设置行都是同一形状，用一张表描述；disabled 与置灰
       // 跟随所属开关，说明文字点「?」后在行后展开。
       const settings = [
@@ -2249,14 +2703,44 @@ window.__ModuleLoader__.load({
       }
       const recordingCard = React.createElement('div', { style: CARD_STYLE }, recordingRows)
       return React.createElement('div', null,
+        selfCheckText === ''
+          ? null
+          : React.createElement('p', { role: 'alert', style: { margin: '0 0 10px', color: DANGER, fontSize: '13px', lineHeight: 1.6 } }, selfCheckText),
         dep.settled && dep.ready === false
           ? React.createElement('p', {
             role: 'alert',
             style: { margin: '0 0 8px', color: DANGER },
           }, MISSING_TEXT)
           : null,
-        sectionHeader('设置'),
+        sectionHeader('语音输入设置'),
         recordingCard,
+        React.createElement('p', {
+          role: 'note',
+          style: {
+            margin: '10px 0 0',
+            padding: '8px 12px',
+            borderRadius: '6px',
+            fontSize: '12px',
+            lineHeight: 1.7,
+            color: 'var(--dsw-alias-label-secondary, #9aa0a6)',
+            background: 'var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.06))',
+          },
+        }, RECOGNITION_NOTICE),
+        playlistNoteText === ''
+          ? null
+          : React.createElement('div', {
+            key: 'playlist-readout',
+            role: 'note',
+            style: {
+              margin: '0 0 8px',
+              padding: '8px 12px',
+              borderRadius: '6px',
+              fontSize: '12px',
+              lineHeight: 1.7,
+              color: 'var(--dsw-alias-label-secondary, #9aa0a6)',
+              background: 'var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.06))',
+            },
+          }, playlistNoteText),
         restriction !== ''
           ? React.createElement('p', {
             role: 'alert',
@@ -2274,14 +2758,114 @@ window.__ModuleLoader__.load({
             style: { margin: '12px 0 0', padding: '10px 12px', borderRadius: '8px', fontSize: '13px', lineHeight: 1.6, background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.12))', color: 'var(--dsw-alias-label-secondary, #9aa0a6)' },
           }, PLATFORM_NOTICE)
           : null,
-        state === ''
-          ? null
-          : React.createElement('p', {
-            role: stateBad ? 'alert' : 'status',
-            style: { margin: '8px 0 0', color: stateBad ? DANGER : undefined },
-          }, state),
+        state === '' ? null : statusLine(state, stateBad),
         helpDialog,
       )
+    }
+
+    // 键位行最右侧的「?」：点开键位录入说明。朗读行复用同一个按钮与同一份说明。
+    function keyHelpButton(onClick, bad) {
+      return React.createElement('button', {
+        type: 'button',
+        'aria-label': '键位设置说明',
+        title: '键位设置说明',
+        onClick,
+        style: {
+          width: '22px', height: '22px', padding: 0,
+          borderRadius: '50%', cursor: 'pointer', lineHeight: 1,
+          border: '1px solid ' + (bad ? DANGER : 'var(--dsh-border, #555)'),
+          background: 'transparent',
+          color: bad ? DANGER : 'var(--dsw-alias-label-secondary, #a3a3a3)',
+        },
+      }, '?')
+    }
+
+    // 「保存」固定 42px、落在 42px 单位槽的位置，键位框与「手动设置」上下左齐头。
+    function keySaveButton(onClick, disabled) {
+      const style = {
+        width: '42px', padding: '6px 0', marginRight: 0, boxSizing: 'border-box',
+        textAlign: 'center', opacity: disabled ? 0.5 : undefined,
+      }
+      if (Primitives.Button) {
+        return React.createElement(Primitives.Button, {
+          variant: 'outline', size: 'md', onClick, disabled: Boolean(disabled), style,
+        }, '保存')
+      }
+      return React.createElement('button', {
+        type: 'button', onClick, disabled: Boolean(disabled),
+        style: {
+          ...style,
+          borderRadius: '6px', border: '1px solid var(--dsh-border, #555)',
+          background: 'transparent', color: 'inherit',
+          cursor: disabled ? 'not-allowed' : 'pointer',
+        },
+      }, '保存')
+    }
+
+    // 键位设置行：网格三列「标题 1fr | 状态 auto | 控件 1fr」。
+    // 状态列贴左 + 右边留 24px 空隙，不与右侧「手动设置」挤在一处。
+    // 朗读组件借同一份实现渲染自己的键位行（见 uiKit），两边因此不会走样。
+    function keyRow(options) {
+      return React.createElement('div', {
+        // 给测试与排查一个稳定的锚点：两个组件各有一行键位，形状一样、来源不同。
+        'data-row': options.row,
+        style: {
+          // 控件那一组永远留在同一行：左边文案变长（未绑定 / 无效）时只让左侧换行，
+          // 否则「手动设置 + 输入框 + 保存」会整体掉到第二行，点一次清空界面就跳一下。
+          display: 'flex', flexWrap: 'nowrap', alignItems: 'center',
+          rowGap: '8px', columnGap: '12px', padding: '10px 14px',
+        },
+      },
+        // 标题不参与收缩：「键位设置」在窄窗口里被挤成两行会连带整行跳到第二行。
+        React.createElement('span', { style: { ...TITLE_MAIN, flexShrink: 0, whiteSpace: 'nowrap' } }, options.title),
+        React.createElement('span', {
+          style: {
+            display: 'flex', flexWrap: 'wrap', alignItems: 'center', rowGap: '4px', columnGap: '4px',
+            fontSize: '13px', opacity: 0.85, marginLeft: 'auto', marginRight: '12px',
+            minWidth: 0, justifyContent: 'flex-end',
+          },
+        },
+          '默认键位：',
+          // 固定宽度：值在「未设置 / 鼠标下侧键 / Ctrl+F8」之间变化时行宽不动。
+          React.createElement('code', { style: { display: 'inline-block', minWidth: '84px' } },
+            options.defaultLabel === '' ? '未设置' : options.defaultLabel),
+          options.setAsDefault === undefined
+            ? null
+            : textLink('设为默认', options.setAsDefault, options.setAsDefaultDisabled === true),
+          textLink('恢复默认', options.reset),
+          React.createElement('span', { style: { marginLeft: '16px' } }, '当前生效：'),
+          React.createElement('code', {
+            style: {
+              display: 'inline-block', minWidth: '84px',
+              color: options.effective ? 'var(--dsw-alias-label-success, #3fb950)' : undefined,
+            },
+          }, options.effectiveText),
+          textLink('清空', options.clear)),
+        React.createElement('div', {
+          style: {
+            display: 'flex', alignItems: 'center', flexWrap: 'nowrap', columnGap: '10px',
+            whiteSpace: 'nowrap', minWidth: 0, flex: '0 0 auto',
+          },
+        },
+          hintButton(options.manualLabel, options.onToggleManual, 'brand'),
+          options.input,
+          options.saveButton,
+          options.help === undefined || options.help === null ? null : helpSlot(options.help)))
+    }
+
+    // 交给朗读组件复用的排版助手：卡片、标题、键位行、保存钮与提示行。
+    // 尺寸与配色只在这一份里维护。
+    function uiKit() {
+      return {
+        card: (children) => React.createElement('div', { style: CARD_STYLE }, children),
+        title: (text) => React.createElement('p', { style: { margin: '0 0 12px', fontSize: '15px', fontWeight: 600 } }, text),
+        keyRow,
+        saveButton: keySaveButton,
+        keyHelpButton,
+        // 由配置页在渲染期补上：朗读行的「?」借这里打开同一份键位说明。
+          statusLine,
+        tipNote,
+      }
     }
 
     // 两个插件自有模态框的最小焦点管理。录制键位时 Esc 先被录制逻辑消费，
@@ -2335,7 +2919,7 @@ window.__ModuleLoader__.load({
      * 探测未定或语音输入正常时什么都不显示。
      */
     function ActivationNotice(props) {
-      const dep = useDependency()
+      const dep = useDependency('voice')
       const missing = dep.settled && dep.ready === false
       const [tick, setTick] = React.useState(0)
       const [busy, setBusy] = React.useState(false)
@@ -2344,68 +2928,10 @@ window.__ModuleLoader__.load({
       const kind = state.kind
       const [closed, setClosed] = React.useState(false)
       const [copied, setCopied] = React.useState(false)
-      // 键位还没设时，同一个插槽换成「先设一个键」的引导框（软引导：可以稍后再说）。
+      // 键位还没设时，同一个插槽换成一句说明：启用不等于能用，键位要去那一行里设。
       const label = useHotkeyLabel()
       const unbound = label === '未绑定' && dep.settled && dep.ready !== false
       const [setupClosed, setSetupClosed] = React.useState(false)
-      const [pending, setPending] = React.useState('')
-      const [setupNote, setSetupNote] = React.useState('')
-      const [setupBusy, setSetupBusy] = React.useState(false)
-      const [listening, setListening] = React.useState(false)
-      React.useEffect(() => {
-        if (!listening) return undefined
-        const accept = (raw) => {
-          const parsed = parseHotkeyDetailed(raw)
-          if (parsed.error !== undefined || parsed.binding === null) {
-            setSetupNote('无法使用：' + (parsed.error || '请按一个可用按键'))
-            return
-          }
-          setPending(raw)
-          setSetupNote('已记下 ' + displayHotkey(parsed.binding) + '，点「保存」生效。')
-          setListening(false)
-        }
-        const onKey = (event) => {
-          event.preventDefault()
-          event.stopPropagation()
-          if (event.key === 'Escape') {
-            setPending('')
-            setSetupNote('已取消')
-            setListening(false)
-            recordingHotkey = false
-            if (event.target && typeof event.target.blur === 'function') event.target.blur()
-            return
-          }
-          const raw = eventToHotkey(event, false)
-          if (raw === undefined) {
-            setSetupNote('这个键不能用作快捷键')
-            return
-          }
-          accept(raw)
-        }
-        const onMouse = (event) => {
-          // 与设置页录制框一致：裸左键要说明原因，不能无声无息。
-          if (event.button === 0 && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
-            setSetupNote('左键留给界面点击，不能单独作为快捷键；要配修饰键使用（如 ctrl+mouse1）。')
-            return
-          }
-          event.preventDefault()
-          event.stopPropagation()
-          const raw = eventToHotkey(event, true)
-          if (raw === undefined) {
-            setSetupNote('这个鼠标键不能用作快捷键')
-            return
-          }
-          accept(raw)
-        }
-        recordingHotkey = true
-        window.addEventListener('keydown', onKey, true)
-        window.addEventListener('mousedown', onMouse, true)
-        return () => {
-          recordingHotkey = false
-          window.removeEventListener('keydown', onKey, true)
-          window.removeEventListener('mousedown', onMouse, true)
-        }
-      }, [listening])
       const dialogRef = React.useRef(null)
       const dialogOpen = missing ? !closed : unbound && !setupClosed
       const dismissDialog = () => {
@@ -2414,40 +2940,6 @@ window.__ModuleLoader__.load({
         if (typeof props.onDismiss === 'function') props.onDismiss()
       }
       useModalDialog(dialogOpen, dismissDialog, dialogRef)
-      const closeSetup = dismissDialog
-      const saveSetup = async () => {
-        const form = sharedForm
-        if (!form) {
-          setSetupNote('配置尚未就绪，请刷新后重试。')
-          return
-        }
-        const parsed = parseHotkeyDetailed(pending)
-        if (parsed.error !== undefined || parsed.binding === null) {
-          setSetupNote('无法使用：' + (parsed.error || '请先按一个组合键'))
-          return
-        }
-        const official = checkOfficialBinding(parsed.binding)
-        if (!official.ok) {
-          setSetupNote(official.message)
-          return
-        }
-        setSetupBusy(true)
-        try {
-          let snap
-          try { snap = form.getSnapshot() } catch (error) { snap = undefined }
-          const ok = await form.mutate([{ op: 'set', path: ['hotkey'], value: pending }], snap && snap.revision)
-          if (ok) {
-            setSetupClosed(true)
-            if (typeof props.onDismiss === 'function') props.onDismiss()
-            return
-          }
-          setSetupNote('保存失败，请重试。')
-        } catch (error) {
-          setSetupNote('保存失败，请重试。')
-        } finally {
-          setSetupBusy(false)
-        }
-      }
       if (!missing) {
         if (!unbound || setupClosed) return null
         return React.createElement('div', {
@@ -2476,32 +2968,12 @@ window.__ModuleLoader__.load({
             React.createElement('h3', {
               id: 'voice-hotkey-setup-title',
               style: { margin: '0 0 8px', fontSize: '15px', color: DANGER },
-            }, '先设一个快捷键'),
+            }, '语音输入还没设快捷键'),
             React.createElement('p', { style: { margin: '0 0 14px' } }, SETUP_TEXT),
-            React.createElement('input', {
-              readOnly: true,
-              value: pending,
-              'aria-label': '快捷键录制框',
-              placeholder: '点这里，然后按下组合键',
-              onFocus: () => {
-                setListening(true)
-                setSetupNote('按下所需组合（Esc 取消）')
-              },
-              onBlur: () => setListening(false),
-              title: '点击后按下所需组合',
-              style: {
-                width: '100%', boxSizing: 'border-box', padding: '8px 10px', marginBottom: '10px',
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '13px',
-                borderRadius: '8px', cursor: 'pointer', color: 'inherit', background: 'transparent',
-                border: '1px solid var(--dsw-alias-border-l2, #4a4a4a)',
-              },
-            }),
-            setupNote === '' ? null : React.createElement('p', {
-              style: { margin: '0 0 12px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #a3a3a3)' },
-            }, setupNote),
-            React.createElement('div', null,
-              actionButton(setupBusy ? '保存中…' : '保存', saveSetup, true, setupBusy || pending === ''),
-              actionButton('稍后', closeSetup, false, setupBusy)),
+            React.createElement('p', {
+              style: { margin: '0 0 16px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #a3a3a3)' },
+            }, READ_ALOUD_SETUP_HINT),
+            React.createElement('div', null, actionButton('知道了', dismissDialog, false, false)),
           ),
         )
       }
@@ -2649,7 +3121,7 @@ window.__ModuleLoader__.load({
      * 所以动态状态只能放在详情页这里，挨着插件名。
      */
     function DependencyBadge(props) {
-      const dep = useDependency()
+      const dep = useDependency('voice')
       const subject = props && props.subject
       if (!subject || subject.kind !== 'bundle') return null
       if (!subject.pkg || subject.pkg.name !== BUNDLE_CONFIG_KEY) return null
@@ -2761,8 +3233,95 @@ window.__ModuleLoader__.load({
      * 会话工具条上的小徽标：显示当前键位，让用户在插件运行期间随时看到热键。
      * 语音依赖确认缺失时显示红色。
      */
+    const PANEL_STYLE = {
+      position: 'fixed', right: '16px', bottom: '88px', width: '320px',
+      maxHeight: '60vh', overflowY: 'auto', overscrollBehavior: 'contain',
+      zIndex: 2147482000, display: 'flex', flexDirection: 'column', gap: '4px',
+      padding: '10px 12px', borderRadius: '10px', boxSizing: 'border-box',
+      background: 'var(--dsw-alias-bg-layer-1, #1f2124)',
+      border: '1px solid var(--dsw-alias-border-l1, rgba(255,255,255,0.14))',
+      boxShadow: '0 12px 32px rgba(0,0,0,0.45)',
+      color: 'var(--dsw-alias-label-primary, #e6e6e6)', fontSize: '12px',
+    }
+    const PANEL_ROW_STYLE = {
+      display: 'flex', alignItems: 'baseline', gap: '8px', width: '100%',
+      padding: '6px 8px', borderRadius: '6px', border: 'none',
+      background: 'transparent', color: 'inherit', fontSize: '12px',
+      textAlign: 'left', cursor: 'pointer', lineHeight: 1.5,
+    }
+
+    function playlistPanelElement(context) {
+      const list = context.list
+      const rows = []
+      rows.push(React.createElement('div', {
+        key: 'head',
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+      },
+        React.createElement('strong', null, '可朗读的回复'),
+        React.createElement('button', {
+          type: 'button',
+          onClick: context.onClose,
+          'aria-label': '关闭可朗读的回复',
+          style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '14px', lineHeight: 1 },
+        }, '×'),
+      ))
+      if (list === undefined) {
+        rows.push(React.createElement('p', { key: 'loading', style: { margin: 0, opacity: 0.8 } }, '正在读取会话…'))
+      } else if (!list.supported) {
+        rows.push(React.createElement('p', { key: 'none', style: { margin: 0, opacity: 0.8 } }, '读不到这个会话的回复。'))
+      } else if (list.entries.length === 0) {
+        rows.push(React.createElement('p', { key: 'empty', style: { margin: 0, opacity: 0.8 } }, '这个会话还没有可朗读的回复。'))
+      } else {
+        for (const entry of list.entries) {
+          rows.push(React.createElement('button', {
+            key: entry.messageId,
+            type: 'button',
+            onClick: () => context.onPlay(entry),
+            style: PANEL_ROW_STYLE,
+          },
+            React.createElement('span', { style: { opacity: 0.6, minWidth: '16px' } }, String(entry.seq === undefined ? '' : (list.entries.indexOf(entry) + 1)) + '.'),
+            React.createElement('span', null, entry.preview),
+          ))
+        }
+      }
+      const foot = []
+      if (list !== undefined && list.hasMore) {
+        foot.push(React.createElement('button', {
+          key: 'older',
+          type: 'button',
+          onClick: context.onOlder,
+          disabled: context.busy,
+          style: { ...PANEL_ROW_STYLE, width: 'auto', textDecoration: 'underline', opacity: context.busy ? 0.6 : 1 },
+        }, '加载更早'))
+      }
+      foot.push(React.createElement('label', {
+        key: 'continuous',
+        style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' },
+      },
+        React.createElement('input', {
+          type: 'checkbox',
+          checked: context.continuous === true,
+          onChange: (event) => context.onContinuous(event.target.checked === true),
+        }),
+        '连续播放',
+      ))
+      rows.push(React.createElement('div', { key: 'foot', style: { display: 'flex', alignItems: 'center', gap: '12px', marginTop: '4px' } }, foot))
+      if (context.continuous === true) {
+        rows.push(React.createElement('p', {
+          key: 'billing',
+          style: { margin: 0, fontSize: '11px', lineHeight: 1.6, opacity: 0.75 },
+        }, '连续播放会逐条合成，按条计费。'))
+      }
+      return React.createElement('div', {
+        [UI_ATTR]: 'true',
+        role: 'dialog',
+        'aria-label': '可朗读的回复',
+        style: PANEL_STYLE,
+      }, rows)
+    }
+
     function ShortcutBadge(props) {
-      const dep = useDependency()
+      const dep = useDependency('voice')
       const label = useHotkeyLabel()
       const conflict = useConflictText()
       const [hover, setHover] = React.useState(false)
@@ -2787,7 +3346,7 @@ window.__ModuleLoader__.load({
       const invalid = label === '配置无效'
       const unavailable = missing || unbound || invalid
       const colour = unavailable ? DANGER : 'var(--dsw-alias-label-tertiary, #9aa0a6)'
-      return React.createElement('button', {
+      const badgeButton = React.createElement('button', {
         ref: anchorRef,
         type: 'button',
         onClick: missing ? openVoicePlugin : openPluginDetails,
@@ -2820,14 +3379,161 @@ window.__ModuleLoader__.load({
         React.createElement('path', { d: 'M4.2 6.6h0M6.6 6.6h0M9 6.6h0M11.4 6.6h0M4.2 9.4h0M11.4 9.4h0' }),
         React.createElement('path', { d: 'M6.2 9.4h3.6' }),
       ))
+      // 列表入口只留右下角常驻的悬浮球（PlaylistDock）：输入区只有这一个状态角标，
+      // 免得两处入口重复、也别让按钮继承徽标的错误色。
+      return badgeButton
     }
 
     /**
      * 会话卡片下方的一行提示。只有用户在语音插件不可用时按下热键才出现，
      * 插件一恢复就消失。
      */
+    const BALL_STYLE = {
+      position: 'fixed', right: '16px', bottom: '88px',
+      width: '40px', height: '40px', borderRadius: '50%', padding: 0,
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      zIndex: 2147482000, cursor: 'pointer',
+      border: '1px solid var(--dsw-alias-border-l1, rgba(255,255,255,0.16))',
+      background: 'var(--dsw-alias-bg-layer-1, #1f2124)',
+      color: 'var(--dsw-alias-label-secondary, #9aa0a6)',
+      boxShadow: '0 6px 18px rgba(0,0,0,0.35)',
+    }
+    const BALL_ICON = React.createElement('svg', {
+      width: 18, height: 18, viewBox: '0 0 16 16', fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round',
+      'aria-hidden': 'true',
+    },
+      React.createElement('path', { d: 'M3 4.5h10M3 8h10M3 11.5h6' }),
+      React.createElement('path', { d: 'M11.4 10.4l1.9 1.9-1.9 1.9' }),
+    )
+
+    // 小球的位置：拖动后记在这里，下次打开还在原地。只存视口坐标，换了窗口
+    // 大小会在读取时按当前视口重新夹回去。
+    const DOCK_STORAGE_KEY = 'dsh-voice-hotkey:dock-position'
+    const DOCK_SIZE = 40
+    const DOCK_MARGIN = 8
+
+    function clampDock(x, y) {
+      const width = (typeof window !== 'undefined' && window.innerWidth) || 1280
+      const height = (typeof window !== 'undefined' && window.innerHeight) || 800
+      const maxX = Math.max(DOCK_MARGIN, width - DOCK_SIZE - DOCK_MARGIN)
+      const maxY = Math.max(DOCK_MARGIN, height - DOCK_SIZE - DOCK_MARGIN)
+      return {
+        x: Math.min(Math.max(DOCK_MARGIN, Math.round(x)), maxX),
+        y: Math.min(Math.max(DOCK_MARGIN, Math.round(y)), maxY),
+      }
+    }
+
+    function readDockPosition() {
+      try {
+        const raw = window.localStorage.getItem(DOCK_STORAGE_KEY)
+        if (typeof raw !== 'string' || raw === '') return undefined
+        const parsed = JSON.parse(raw)
+        if (!parsed || typeof parsed.x !== 'number' || typeof parsed.y !== 'number') return undefined
+        return clampDock(parsed.x, parsed.y)
+      } catch (error) {
+        return undefined
+      }
+    }
+
+    function writeDockPosition(position) {
+      try {
+        window.localStorage.setItem(DOCK_STORAGE_KEY, JSON.stringify(clampDock(position.x, position.y)))
+      } catch (error) {
+        // 无痕/受限环境存不了就不存：位置只在本次会话里有效。
+      }
+    }
+
+    /**
+     * 常驻的列表入口：可以拖到任意位置的小球，点开是列表面板。
+     * 与工具条徽标里那颗小按钮共用同一份面板，区别只是「看得见」。
+     */
+    function PlaylistDock() {
+      const dep = useDependency('voice')
+      const [open, setOpen] = React.useState(false)
+      const [list, setList] = React.useState(undefined)
+      const [busy, setBusy] = React.useState(false)
+      const [continuous, setContinuous] = React.useState(false)
+      const [position, setPosition] = React.useState(readDockPosition)
+      const missing = dep.settled && dep.ready === false
+      React.useEffect(() => {
+        if (!open) return undefined
+        setList(readAloudPlaylist())
+        return () => releasePlaylist()
+      }, [open])
+      // 语音组件整体不可用时不给入口：点开也只会是一句「读不到」。
+      if (missing) return null
+      const play = (entry) => {
+        const bridge = typeof window === 'undefined' ? undefined : window.__dshVoiceHotkeyBridge
+        const entries = list === undefined ? [] : list.entries
+        const at = entries.indexOf(entry)
+        const queue = continuous && at >= 0 ? entries.slice(at) : [entry]
+        if (bridge && typeof bridge.play === 'function') {
+          bridge.play({ sessionId: list && list.sessionId, messageId: entry.messageId }, queue)
+        }
+      }
+      // 拖动：按下后跟手移动，松手才落盘；没移动就算一次点击，不吞掉展开动作。
+      const startDrag = (event) => {
+        if (event.button !== 0) return
+        const startX = event.clientX
+        const startY = event.clientY
+        const origin = position === undefined
+          ? { x: (window.innerWidth || 1280) - 56, y: (window.innerHeight || 800) - 128 }
+          : position
+        let moved = false
+        const onMove = (moveEvent) => {
+          const dx = moveEvent.clientX - startX
+          const dy = moveEvent.clientY - startY
+          if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return
+          moved = true
+          setPosition(clampDock(origin.x + dx, origin.y + dy))
+        }
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove, true)
+          window.removeEventListener('mouseup', onUp, true)
+          if (!moved) return
+          setPosition((latest) => {
+            if (latest !== undefined) writeDockPosition(latest)
+            return latest
+          })
+        }
+        window.addEventListener('mousemove', onMove, true)
+        window.addEventListener('mouseup', onUp, true)
+      }
+      const older = () => {
+        setBusy(true)
+        Promise.resolve(loadOlderPlaylist(list && list.sessionId))
+          .then((next) => setList(next))
+          .catch(() => {})
+          .then(() => setBusy(false))
+      }
+      return React.createElement(React.Fragment, null,
+        React.createElement('button', {
+          type: 'button',
+          onClick: () => setOpen(!open),
+          onMouseDown: startDrag,
+          'aria-label': open ? '收起可朗读的回复' : '可朗读的回复',
+          title: '可朗读的回复（可拖动到别处）',
+          style: position === undefined
+            ? BALL_STYLE
+            : { ...BALL_STYLE, left: position.x + 'px', top: position.y + 'px', right: 'auto', bottom: 'auto', cursor: 'grab' },
+        }, BALL_ICON),
+        open
+          ? playlistPanelElement({
+            list,
+            busy,
+            continuous,
+            onClose: () => setOpen(false),
+            onPlay: play,
+            onOlder: older,
+            onContinuous: setContinuous,
+          })
+          : null,
+      )
+    }
+
     function ComposerHint() {
-      const dep = useDependency()
+      const dep = useDependency('voice')
       const hint = useHint()
       const kindOfHint = useHintKind()
       const [tick, setTick] = React.useState(0)
@@ -2891,6 +3597,7 @@ window.__ModuleLoader__.load({
     }
 
     let disposePreviousApply
+    let voiceBridge
     let diagnosticOwner
     function disposeHandle(handle) {
       try {
@@ -2908,9 +3615,30 @@ window.__ModuleLoader__.load({
         clearHint()
         cancelAutoSend(false)
         appCtx = ctx
+        // 朗读组件是另一个包、另一份浏览器半：两边只通过这个小桥交换状态
+        // （谁在录音、谁在朗读、朗读的排版助手、开始/停止朗读）。
+        if (typeof window !== 'undefined') {
+          const existing = window.__dshVoiceHotkeyBridge
+          const bridge = existing !== undefined && existing !== null
+            ? existing
+            : { recording: false, reading: false, play: null, stop: null }
+          bridge.ui = uiKit()
+          // 朗读半要判「现在是不是在录音」：它读不到本半的会话登记，所以由本半
+          // 提供一个现成的判定函数（DOM 只有本半知道怎么读）。
+          bridge.recordingNow = () => {
+            const session = currentComposer()
+            if (session === undefined || session === null || !session.root) return false
+            const row = voiceRow(session.root)
+            if (row === null) return false
+            const phase = typeof row.getAttribute === 'function' ? row.getAttribute('data-voice-activity') : null
+            return phase === 'recording' || phase === 'requesting'
+          }
+          voiceBridge = bridge
+          window.__dshVoiceHotkeyBridge = bridge
+        }
         const owner = {}
-        const ownMonitor = createDependencyMonitor(ctx)
-        monitor = ownMonitor
+        const layer = createDetectionLayer(ctx)
+        detection = layer
         let binding = null
         // 键位变化后重算冲突提示；官方服务不可用时保持为空操作。
         let refreshConflicts = () => {}
@@ -2923,21 +3651,32 @@ window.__ModuleLoader__.load({
 
         const publish = (nextMode) => {
           if (typeof nextMode === 'string') currentMode = nextMode
-          const state = ownMonitor.state
+          const state = layer.snapshot('voice')
           diagnosticOwner = owner
-          window.__voiceHotkey = {
+          // 键位解析入口：与朗读半的对应入口逐项比对，防止两份实现走样。
+      window.__voiceHotkeyKeys = {
+        parse: parseHotkeyDetailed,
+        display: displayHotkey,
+        // 鼠标键位在语音半走 matchesMouse：matches() 只认键盘。
+        matches: (event, binding) => (binding.mouse === undefined ? matches(event, binding) : matchesMouse(event, binding)),
+      }
+      // 小球的拖动位置：给测试与排查一个出口（纯函数，无副作用）。
+      window.__voiceHotkeyDock = { clamp: clampDock, read: readDockPosition, write: writeDockPosition }
+      window.__voiceHotkey = {
             mode: currentMode,
             hotkey: binding === null ? hotkeyLabel : displayHotkey(binding),
             dependency: state.ready === true,
             dependencyState: { ready: state.ready === true, settled: state.settled, changes: state.changes },
             toggle: () => toggle(currentComposer()),
             vad: () => vadSnapshot(),
+            playlist: (sessionId) => readAloudPlaylist(sessionId),
+            playlistOlder: (sessionId) => loadOlderPlaylist(sessionId),
           }
         }
         const mark = (nextMode) => {
           if (typeof nextMode === 'string') mode = nextMode
           try {
-            const state = ownMonitor.state
+            const state = layer.snapshot('voice')
             const flag = state.settled && state.ready === false ? '-nodep' : ''
             document.title = document.title.replace(/\s*·voice:[a-z-]+/u, '') + ' ·voice:' + mode + flag
           } catch (error) {
@@ -2947,11 +3686,20 @@ window.__ModuleLoader__.load({
         const cleanup = () => {
           if (cleaned) return
           cleaned = true
+          if (voiceBridge) {
+            voiceBridge.recordingNow = null
+            voiceBridge = undefined
+          }
+          setSelfCheck('slots', undefined)
+          setSelfCheck('forms', undefined)
           for (let at = cleanups.length - 1; at >= 0; at -= 1) {
             try { cleanups[at]() } catch (error) { /* 继续清理其余项 */ }
           }
           cleanupHold()
           stopVad()
+          releasePlaylist()
+          setPlaylistReadout(IDLE_PLAYLIST_READOUT)
+          lastSessionId = undefined
           vadWarned = false
           cancelAutoSend(false)
           composerSessions.clear()
@@ -2962,22 +3710,27 @@ window.__ModuleLoader__.load({
           silenceAutoStop = false
           silenceMs = SILENCE_DEFAULT
           shortcutService = undefined
+          micBindingLive = null
           clearHint()
-          if (monitor === ownMonitor) monitor = undefined
+          if (detection === layer) detection = undefined
           if (appCtx === ctx) appCtx = undefined
           try { document.title = document.title.replace(/\s*·voice:[a-z-]+/u, '') } catch (error) { /* 静默忽略 */ }
           if (diagnosticOwner === owner) {
             try { delete window.__voiceHotkey } catch (error) { window.__voiceHotkey = undefined }
             diagnosticOwner = undefined
           }
+          // 主页不在了，把交出去的排版助手收回来。
+          if (typeof window !== 'undefined' && window.__dshVoiceHotkeyBridge) {
+            window.__dshVoiceHotkeyBridge.ui = null
+          }
           if (disposePreviousApply === cleanup) disposePreviousApply = undefined
         }
         disposePreviousApply = cleanup
 
         ctx.effect(() => {
-          const offMonitor = ownMonitor.subscribe(() => {
-            if (ownMonitor.state.ready === true && hintKind === 'dependency') clearHint()
-            if (ownMonitor.state.ready === false) {
+          const offVoice = layer.subscribe('voice', () => {
+            if (layer.snapshot('voice').ready === true && hintKind === 'dependency') clearHint()
+            if (layer.snapshot('voice').ready === false) {
               // 语音插件被卸载/停用时，录音行会消失；别等下一帧轮询，立刻释放分析麦。
               stopVad()
               cancelAutoSend(false)
@@ -2985,18 +3738,20 @@ window.__ModuleLoader__.load({
             mark()
             publish()
           })
-          const stopMonitor = ownMonitor.start()
-          addCleanup(offMonitor)
-          addCleanup(stopMonitor)
+          const stopDetection = layer.start()
+          addCleanup(offVoice)
+          addCleanup(stopDetection)
 
           const runHotkey = (event) => {
-            if (!hasVoiceDependency(ctx)) {
+            if (!layer.available('voice')) {
               // 保持文档写明的非侵入行为：只解释原因，让原组合键继续传给应用/浏览器。
               showHint(HINT_TEXT)
               return false
             }
             event.preventDefault()
             event.stopPropagation()
+            // 开始录音前先让朗读停下：两路音频不能同时占麦克风与扬声器。
+            if (voiceBridge && typeof voiceBridge.stop === 'function') voiceBridge.stop()
             const session = currentComposer()
             if (triggerMode === 'hold') {
               try {
@@ -3035,6 +3790,8 @@ window.__ModuleLoader__.load({
 
           const onKeyDown = (event) => {
             noteComposerActivity(event.target)
+            // 面板里的按键属于面板（上下键、方向键、播放按钮的 Enter）。
+            if (insideOwnUi(event.target)) return
             // 输入法组词期间按下的键先交给候选框，不该触发录音；部分浏览器
             //（含旧内核）把组词中的按键报成 keyCode 229。
             if (event.isComposing || event.keyCode === 229) return
@@ -3062,6 +3819,10 @@ window.__ModuleLoader__.load({
           let suppressContextMenu = false
           const onMouseDown = (event) => {
             noteComposerActivity(event.target)
+            if (insideOwnUi(event.target)) {
+              suppressContextMenu = false
+              return
+            }
             if (recordingHotkey) return
             suppressContextMenu = false
             if (binding === null || !matchesMouse(event, binding)) return
@@ -3148,12 +3909,21 @@ window.__ModuleLoader__.load({
                 return undefined
               }
             }
+            const registerKeyed = (key, component, rowKey) => {
+              try {
+                return slots.inject(key, () => slots.register({ name: key, key: rowKey }, component))
+              } catch (error) {
+                return undefined
+              }
+            }
+            setSelfCheck('slots', true)
             const disposers = [
-              register('plugins.bundle.config', ConfigView),
+              registerKeyed('plugins.row.config', VoiceRowConfigView, ROW_CONFIG_KEY),
               register('plugins.bundle.activation', ActivationNotice),
               register('plugins.detail.badge', DependencyBadge, 'voice-hotkey-dependency'),
               register('conversation.input.right', ShortcutBadge, 'voice-hotkey-badge'),
               register('conversation.composer.dock', ComposerHint, 'voice-hotkey-hint'),
+            register('conversation.composer.dock', PlaylistDock, 'voice-hotkey-playlist'),
             ]
             return () => {
               for (const dispose of disposers) disposeHandle(dispose)
@@ -3163,7 +3933,11 @@ window.__ModuleLoader__.load({
 
           const disposeConfig = ctx.inject(['configForms'], (configCtx) => {
             const forms = configCtx.configForms
-            if (!forms || typeof forms.get !== 'function' || typeof forms.describe !== 'function') return undefined
+            if (!forms || typeof forms.get !== 'function' || typeof forms.describe !== 'function') {
+              setSelfCheck('forms', false)
+              return undefined
+            }
+            setSelfCheck('forms', true)
             shellConfigForms = forms
             const describe = forms.describe()
             let activeForm
@@ -3211,6 +3985,7 @@ window.__ModuleLoader__.load({
               const text = resolveRaw(snap && snap.value ? snap.value.hotkey : undefined)
               if (text === '') {
                 binding = null
+                micBindingLive = null
                 setHotkeyLabel('未绑定')
                 publish('config')
                 mark('config')
@@ -3220,6 +3995,7 @@ window.__ModuleLoader__.load({
               const parsed = parseHotkeyDetailed(text)
               if (parsed.error !== undefined || parsed.binding === null) {
                 binding = null
+                micBindingLive = null
                 setHotkeyLabel('配置无效')
                 console.warn('[voice-hotkey] 无法解析键位：', text)
                 publish('config')
@@ -3228,6 +4004,7 @@ window.__ModuleLoader__.load({
                 return
               }
               binding = parsed.binding
+              micBindingLive = binding
               setHotkeyLabel(displayHotkey(binding))
               publish('config')
               mark('config')
@@ -3246,6 +4023,7 @@ window.__ModuleLoader__.load({
                 stopVad()
                 cancelAutoSend(false)
                 binding = null
+                micBindingLive = null
                 setHotkeyLabel('未绑定')
                 publish('config')
                 mark('config')
@@ -3273,6 +4051,13 @@ window.__ModuleLoader__.load({
             }
           })
           addCleanup(() => disposeHandle(disposeConfig))
+          // 服务缺席时 inject 的回调根本不会被调用，所以「没有结论」要等窗口过去
+          // 才判失败：窗口内挂上就是正常启动，不会闪红字。
+          const selfCheckTimer = setTimeout(() => {
+            if (selfCheck.slots === undefined) setSelfCheck('slots', false)
+            if (selfCheck.forms === undefined) setSelfCheck('forms', false)
+          }, SELF_CHECK_MS)
+          addCleanup(() => clearTimeout(selfCheckTimer))
 
           // 已保存键位的实时冲突提示：只读官方服务，不注册、不自动解绑；
           // 保存时是否拦截由 checkOfficialBinding() 负责。服务不在（旧壳、

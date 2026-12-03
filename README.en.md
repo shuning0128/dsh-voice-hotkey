@@ -1,15 +1,17 @@
 ---
-description: "A dedicated keyboard/mouse trigger for DeepSeek Harness voice input, with optional silence auto-stop, pre-recording composer focus, and send-after-transcription."
+description: "Independent keyboard/mouse triggers for DeepSeek Harness voice input and read-aloud: dictation with optional silence auto-stop, pre-recording composer focus, and send-after-transcription; a separate read-aloud hotkey."
 kind: "package-bundle"
 ---
 
-# Voice Hotkey
+# Voice input & read-aloud hotkey
 
 English | [中文](README.md)
 
 ## Summary
 
-This package provides an independent trigger for the built-in voice input (dictation), with two modes: Press once to start and again to stop, or hold the trigger and release to finish. The trigger is configurable and accepts keyboard combinations as well as mouse side buttons. Before recording starts, focus is returned to the composer with the caret at the end when needed; Press-once mode can also stop automatically after the configured period of silence once speech has started.
+This package provides independent triggers for the built-in voice input (dictation) and for read-aloud. Dictation has two modes: Press once to start and again to stop, or hold the trigger and release to finish. The trigger is configurable and accepts keyboard combinations as well as mouse side buttons. Before recording starts, focus is returned to the composer with the caret at the end when needed; Press-once mode can also stop automatically after the configured period of silence once speech has started.
+
+The package contains two components: **Voice input hotkey** (the dictation key and its settings) and **Read aloud hotkey** (the read-aloud key). Both appear under Components on the plugin detail page, and each has its own table on the configuration page. Each component is its own package, so those are the only two rows, with a microphone and a speaker icon respectively; the plugin list and the detail-page header use this bundle's own mic-plus-speaker icon. Disabling the read-aloud component hides only its table and key; disabling the voice input component hides the whole configuration page, because that package ships the entire interface and the key listener.
 
 When the voice input plugin is not enabled, this package does not claim the key, and it reports the state in the interface instead of failing silently.
 
@@ -18,6 +20,7 @@ When the voice input plugin is not enabled, this package does not claim the key,
 - [Install](#install)
 - [Usage](#usage)
 - [Key rules](#key-rules)
+- [Read-aloud key settings](#read-aloud-key-settings)
 - [Silence auto-stop (Press-once mode only)](#silence-auto-stop-press-once-mode-only)
 - [Send after transcription](#send-after-transcription)
 - [When the voice plugin is unavailable](#when-the-voice-plugin-is-unavailable)
@@ -37,7 +40,7 @@ In Plugins → Add plugin, enter:
 
 A local directory path is also accepted. After installation, enable the package in the plugin list.
 
-A Git checkout does not include `node_modules`. Before enabling a local source directory, run `npm install --ignore-scripts` there to install its declared dependencies; otherwise the missing `@deepseek-ai/schemastery` package can cause `ERR_MODULE_NOT_FOUND`.
+The two component packages are installed automatically as dependencies of this bundle; installing from npm needs nothing extra. A Git checkout does not include `node_modules`, so before enabling a local source directory, run `npm install --ignore-scripts` there to install its declared dependencies; otherwise the missing `@deepseek-ai/schemastery` package can cause `ERR_MODULE_NOT_FOUND`. When you link a local directory with `link:`, npm does not install the linked package's dependencies — link the component packages as well, or install from npm instead.
 
 Once enabled, a keyboard icon appears at the right end of the composer toolbar, indicating that the package is loaded:
 
@@ -53,6 +56,8 @@ A red icon means either no key is configured or voice input is currently unavail
 
 The configuration page offers key capture and a manual-input mode, plus Clear, Set as default (used by Restore default), the trigger options, silence auto-stop, and the auto-send settings. Changes take effect immediately without a restart.
 
+The voice card also ends with a note: whether recognition runs locally or in the cloud, and whether it is billed by duration, is decided by the "Voice input" plugin's own settings — this package does not change it. Cloud recognition incurs charges paid by the DeepSeek account or API key.
+
 ## Key rules
 
 - A key consists of modifiers plus one key, joined by `+`, case-insensitive, for example `ctrl+F8`, `meta+shift+D`, `ctrl+ArrowUp`.
@@ -65,6 +70,16 @@ The configuration page offers key capture and a manual-input mode, plus Clear, S
 - If a saved key later gains an official command, the plugin only warns that the combination is occupied; it does not unbind the key automatically.
 
 Keys do not need to be typed: click the capture field and press the combination. While capturing, `Esc` cancels only the recording and leaves the configuration or setup dialog open.
+
+## Read-aloud key settings
+
+Read-aloud is the separate "Read aloud hotkey" component; its key lives in its own table ("Read-aloud key settings") on the configuration page, independent of the voice key. It behaves like the hotkey row (capture, manual entry, clear, set as default, restore default), and saving checks the official shortcut catalog as well. The read-aloud key and the voice key cannot be the same: the side saved later is refused with an explanation, and while both keys match, the configuration page keeps showing a reminder until one of them is changed. Unbound by default.
+
+Once bound, the key reads aloud the latest finalized assistant reply in the current session; pressing the same key again while it is playing stops the reading. Nothing is focused or scrolled during playback. The reading itself comes from the read-aloud component bundled with DeepSeek Harness (verified on **0.2.3-alpha.3**; older releases are unverified — without the component the key is left to the browser and a one-line hint explains why). Recording and reading are mutually exclusive: pressing the read-aloud key during a recording only shows a hint, and pressing the voice key during playback stops the reading first and then starts recording. A hint also explains when the session has nothing to read, the reply has no readable text, or the reading fails.
+
+A list button sits next to the shortcut badge in the composer toolbar. It opens the replies in the current session that can be read: click a row to start from that reply, click the playing row to stop. With Continuous play on, clicking a row reads from there to the end of the list - each reply is synthesized in turn, so the panel says so and notes that it is billed per reply; Load earlier pulls older history in. Opening the list only reads replies that already exist in the session and costs nothing by itself.
+
+Disabling the "Read aloud hotkey" component on the detail page hides its table on the configuration page and leaves the voice key untouched. The reverse does not hold: disabling "Voice input hotkey" also hides the configuration page and stops the read-aloud key, because that package ships the interface and the key listener.
 
 ## Silence auto-stop (Press-once mode only)
 

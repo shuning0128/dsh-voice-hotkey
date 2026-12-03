@@ -1,6 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Voice input hotkey">
-  <rect x="24" y="8" width="16" height="30" rx="8" fill="#2b7fff"/>
-  <path d="M16 30a16 16 0 0 0 32 0" fill="none" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
-  <line x1="32" y1="46" x2="32" y2="54" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
-  <line x1="22" y1="54" x2="42" y2="54" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Voice input and read aloud">
+  <g transform="translate(1.2 1.9) scale(0.66)">
+    <rect x="24" y="8" width="16" height="30" rx="8" fill="#2b7fff"/>
+    <path d="M16 30a16 16 0 0 0 32 0" fill="none" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
+    <line x1="32" y1="46" x2="32" y2="54" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
+    <line x1="22" y1="54" x2="42" y2="54" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g transform="translate(30 32) scale(0.62)">
+    <rect x="8" y="24" width="9" height="16" rx="2" fill="#2b7fff"/>
+    <path d="M17 24 30 14v36L17 40Z" fill="#2b7fff"/>
+    <path d="M36 22a12 12 0 0 1 0 20" fill="none" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
+    <path d="M43 15a20 20 0 0 1 0 34" fill="none" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <line x1="47" y1="12" x2="17" y2="52" stroke="#2b7fff" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
 </svg>

@@ -1,7 +1,7 @@
 {
   "name": "@shuning0128/dsh-voice-hotkey",
-  "version": "0.2.4",
-  "description": "给 DeepSeek Harness 的语音输入加一个可配置的键盘或鼠标开关：按一次切换或按住说话，可选静音自动停止、开录前自动聚焦与识别完自动发送。",
+  "version": "0.3.0",
+  "description": "给 DeepSeek Harness 的语音输入与朗读各加一个可配置的键盘或鼠标开关：听写按一次切换或按住说话，可选静音自动停止、开录前自动聚焦与识别完自动发送；朗读键位单独设置，并提供可朗读回复的列表。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/shuning0128/dsh-voice-hotkey.git"
@@ -15,7 +15,9 @@
     "voice",
     "dictation",
     "hotkey",
-    "speech-to-text"
+    "speech-to-text",
+    "read-aloud",
+    "text-to-speech"
   ],
   "license": "MIT",
   "publishConfig": {
@@ -24,40 +26,38 @@
   "author": "shuning0128",
   "type": "module",
   "scripts": {
+    "sync:shared": "node scripts/sync-shared.mjs",
+    "pretest": "node scripts/sync-shared.mjs --check",
     "test": "node test/harness.mjs",
-    "check": "node --check index.js && node --check client.js"
+    "check": "node --check index.js && node --check shared/hotkeys.js && node --check scripts/sync-shared.mjs && node --check packages/voice/index.js && node --check packages/voice/client.js && node --check packages/read-aloud/index.js && node --check packages/read-aloud/client.js",
+    "prepack": "node scripts/sync-shared.mjs",
+    "prepublishOnly": "node scripts/sync-shared.mjs --check"
   },
   "engines": {
     "dsh": ">=0.2.1-rc.1 <0.3.0-0"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.4"
+    "@shuning0128/dsh-voice-hotkey-read-aloud": "0.3.0",
+    "@shuning0128/dsh-voice-hotkey-voice": "0.3.0"
   },
   "exports": {
     ".": "./index.js",
-    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
-    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
+    "icon.svg",
     "README.md",
     "README.en.md",
     "docs/images/composer-keyboard-icon.png",
-    "CHANGELOG.md",
-    "icon.svg"
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": []
     }
   }
 }
