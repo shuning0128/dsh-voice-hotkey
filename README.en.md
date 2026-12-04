@@ -4,13 +4,11 @@ English | [中文](README.md)
 
 ## Summary
 
-This is one package, one plugin, one settings page: it gives voice input (dictation) and read-aloud each a trigger key, and both live in Settings → 「语音输入与朗读」 (the interface is Chinese) as two cards, 「语音输入设置」 and 「语音朗读设置」, each edited on its own.
+This is one package, one plugin, one settings page: it gives voice input (dictation) and read-aloud each a trigger key, and both live in Settings → 「语音输入与朗读」 (the interface is Chinese) as two cards, 「语音输入设置」 and 「语音朗读设置」, each edited on its own. Enabling the package is not the same as having it work — you configure the keys yourself. If the dictation key is still empty after enabling, the plugin detail page shows a one-time note with a "Settings" link.
 
-- Dictation supports two modes, Press once and Long press to talk; the trigger can be a keyboard combination or a mouse side button.
-- Read-aloud uses its own key to control playback: from idle it reads the **latest finished assistant reply in the current session**, a short press while playing pauses and another resumes, and holding the key (about 0.6 s) stops. A small draggable ball at the bottom-right of the composer opens a list of readable replies, which you can play one by one or continuously.
+- **Dictation** supports two modes, Press once and Long press to talk; the trigger can be a keyboard combination or a mouse side button. Before recording starts the plugin returns focus to the composer and moves the caret to the end; in Press-once mode it can also stop after the configured stretch of silence once you have started speaking, and optionally send the draft after transcription.
+- **Read aloud** uses its own key to control playback: from idle it reads the latest finished assistant reply in the current session, a short press while playing pauses and another resumes, and holding the key (about 0.6 s) stops. A small draggable ball at the bottom-right of the composer opens a list of readable replies, which you can play one by one or continuously.
 - Each side has its own switch: turning one off does not unload the plugin or affect the other, and the disabled side stops claiming keys and stops showing hints.
-
-Enabling the package is not the same as having it work — both keys are configured by you. If the dictation key is still empty after enabling, the plugin detail page shows a one-time note with a "Settings" link.
 
 > **⚠ Cost and disclaimer**: this plugin only provides shortcuts and UI. It does not provide speech recognition or synthesis, and it never bills or collects any fee.
 >
@@ -21,17 +19,18 @@ Enabling the package is not the same as having it work — both keys are configu
 
 - [Install](#install)
 - [Usage](#usage)
-- [Status and colours](#status-and-colours)
-- [Key rules](#key-rules)
-- [Read aloud](#read-aloud)
+- [Dictation](#dictation)
 - [Silence auto-stop (Press-once mode only)](#silence-auto-stop-press-once-mode-only)
 - [Send after transcription](#send-after-transcription)
-- [When the voice plugin is unavailable](#when-the-voice-plugin-is-unavailable)
+- [Read aloud](#read-aloud)
+- [Status and colours](#status-and-colours)
+- [Key rules](#key-rules)
+- [When dependencies are unavailable](#when-dependencies-are-unavailable)
 - [Known limitations](#known-limitations)
 - [Compatibility](#compatibility)
 - [License](#license)
 
------
+---
 
 ## Install
 
@@ -54,153 +53,177 @@ The icon's colour says whether the components are usable, and when something nee
 ## Usage
 
 1. Confirm that both "Voice input" and this package are enabled (see the previous section).
-2. Open Settings → 「语音输入与朗读」 (or press `Ctrl+,` and pick this section), click the key field on the 「语音输入设置」 card, press the desired combination (mouse side buttons are accepted), then click Save.
-3. Use the configured trigger according to the selected mode. The Trigger option offers Press once (default) or Long press to talk; in long-press mode the key starts recording and releasing it finishes immediately, while a press shorter than Minimum long-press time (presets from 200 to 1000 ms; Manual settings accepts 100–2000 ms) is treated as an accidental touch and cancelled.
+2. The first time the plugin is enabled a shortcut guide appears: click the key field, press the desired combination (mouse side buttons are accepted), then click Save. Choose Later to skip and set it from the plugin detail page afterwards.
+3. Open Settings → 「语音输入与朗读」, click the key field on the 「语音输入设置」 card, press the combination, then click Save; Manual settings lets you type it instead. Changes take effect immediately without a restart, and Set as default / Restore default / Clear default bring back or clear the preset.
+4. Use the key with the selected trigger mode (see the next section).
 
-The key row has the title with "Manual settings / field / Save / ?" on top, and a single centred footnote below: "Default key / Set as default / Restore default / Clear default / Active key / Clear" all kept on one line. Keys can be captured or typed by hand via Manual settings. Changes take effect immediately without a restart.
+The key row has the title with "Manual settings / field / Save / ?" on top, and a single centred footnote below: "Default key / Set as default / Restore default / Clear default / Active key / Clear" all kept on one line. Keys can be captured or typed by hand via Manual settings.
 
-Each card title carries its own switch:
+Each card has a switch next to its title:
 
-- Turning off the Voice input card: the dictation key stops claiming keys, and any recording, silence analysis or pending auto-send is stopped.
-- Turning off the Read aloud card: the read-aloud key and the draggable ball are disabled, and playback stops.
+- Turning off the 「语音输入设置」 switch stops the dictation key from claiming input and cancels recording, silence analysis and any pending auto-send countdown.
+- Turning off the 「语音朗读设置」 switch disables the read-aloud key and the ball and stops anything currently playing.
 
-A disabled card fades, the status list says "Off", and turning it back on restores it immediately — no need to unload or restart.
+A disabled card fades and its status line says "Off"; turning it back on restores everything without unloading or restarting. The disabled half claims no keys, shows no hints, and does not affect the other half.
 
-The card also carries a fixed note: whether recognition runs locally or in the cloud, and whether it is billed by duration, is decided by the "Voice input" plugin's own settings; this page does not change it. **Make sure it is set to a local model before enabling it**; cloud recognition costs money, paid through your DeepSeek account or API key, and is unrelated to this plugin.
+The card also carries a fixed note: whether speech recognition runs locally or in the cloud, and whether it is billed by duration, is decided by the "Voice input" plugin's own settings; this plugin does not change it. **Make sure it is set to a local model before enabling it**; cloud recognition is billed through your DeepSeek account or API key and is unrelated to this plugin.
 
-## Status and colours
+## Dictation
 
-The settings page starts with a status list (two columns, three rows) — the quickest place to look:
+The "Voice input" component owns recording and transcription; this plugin handles the key, focus, silence detection and auto-send around it.
 
-| Item | Meaning |
-| --- | --- |
-| Voice input component | Whether the upstream "Voice input" is ready; when missing you can copy its package name, when disabled an Enable button sits next to it |
-| Read-aloud component | Whether the official "Read aloud" component is installed and enabled |
-| Dictation key | Bound / not bound / invalid |
-| Read-aloud key | The same; leaving it empty does not affect dictation |
-| Shortcut check | Whether the official shortcut catalog reports a conflict |
-| Load self-check | Whether the plugin's interface part mounted cleanly |
+### Two trigger modes
 
-The composer icon uses the same source, and colour only answers "are the components usable":
+Chosen in the 「语音输入设置」 card under Trigger; takes effect immediately:
 
-| Colour | Meaning |
-| --- | --- |
-| Cyan | Both sides work |
-| Blue | Only dictation works (read-aloud missing or switched off is not a fault) |
-| Purple | Only read-aloud works (dictation switched off) |
-| Orange | One side is broken: dictation fails, or read-aloud is installed and enabled but unusable |
-| Red | Neither side works |
-| Grey | Both features are switched off |
+- **Press once** (default): press to start recording, press again to stop and transcribe. Suited to dictating long passages without holding the key.
+- **Long press to talk**: hold the key to record and release to stop and transcribe immediately; a press shorter than Minimum long-press time (presets from 200 to 1000 ms; Manual settings accepts 100–2000 ms) counts as an accidental touch and produces no request. Silence auto-stop is unavailable in this mode because releasing the key already ends the recording.
 
-A missing key, an invalid key or a shortcut conflict **does not change the colour** — it only adds a phrase next to the icon.
+In either mode, recordings started from the microphone button in the composer are not ours: the key does not stop them and auto-send never touches them.
 
-## Key rules
+### Before and during recording
 
-- A key is one key plus optional modifiers, joined with `+`, case-insensitive, for example `ctrl+F8`, `meta+shift+D`, `F9`.
-- **Modifiers are optional**: a single unmodified key such as `F9`, `d` or `/` can be saved. Keep in mind that a bare letter, arrow or common symbol competes with typing and caret movement. **A modifier pressed on its own (Shift, Ctrl, Alt, ⌘) is never a binding**. **`Shift` does not count on its own either**: `Shift` + any key (letter, symbol, function key, mouse) is rejected; add a Ctrl, Alt or ⌘ as well and it is allowed. On the web version the official shortcut catalog rejects a key without modifiers.
-- Mouse keys keep minimal rules: **left and middle buttons need a modifier** (they stay reserved for UI clicks); **side buttons (`mouse4` back, `mouse5` forward) may be used alone**; on desktop **the right mouse button (`mouse3`) may also be used alone**, firing without opening a context menu (on the web version a modifier is still required, because browsers keep the context menu).
-- Available keys: `F1`–`F24`, letters, digits, symbol keys, arrow keys, `Home`/`End`, `PgUp`/`PgDn`, `Ins`/`Del`, `Space`, `Tab`, `Enter`.
-- The numeric keypad uses its own names: `num1`–`num0`, `num+` `num-` `num*` `num/` `num.`, `numenter`, `numequal`, `numcomma`. Main-row digits and the keypad do not interfere; a main-row plus can be written `ctrl++` or `ctrl+plus` (shown as `Ctrl+Shift+=`).
-- Mouse buttons: `mouse1`–`mouse5` (1 left, 2 middle, 3 right, 4 back, 5 forward), also writable as `middle`/`back`/`forward`. Browser back/forward belong to the browser and cannot be intercepted on the web; use a modifier with side buttons there, or the desktop app.
-- **Before saving, the official shortcut catalog is checked**: when the combination collides with a built-in command (such as "Open settings"), or the catalog marks it reserved, unsupported on web, or requiring a modifier, the settings page explains why and **refuses to save**. The check runs as soon as a complete key is captured or typed; a restricted key turns the field red and disables Save and Set as default. When the catalog is unavailable, saving is allowed but the page says "the official shortcut catalog cannot be checked right now". Keypad keys and keys absent from the catalog keep the plugin's own minimal rules.
-- If the official catalog later gains a command with the same key, the plugin only reports "already taken" and never unbinds it; changing the key stays your decision.
-- Mouse keys are always shown in words (left / middle (wheel) / right / back / forward), while keyboard keys keep the names printed on the caps (`PgUp`, `Ins`, `Space`) — the keyboard already says it. The field shows exactly what gets stored, and typing the spelled-out mouse name is accepted too.
+- If focus is not in the composer when the key is pressed, the plugin returns focus to it and moves the caret to the end, so the official transcription has a definite insertion point even if you just clicked a button. If focus is already in the composer, the caret and selection are left alone.
+- The official "Voice input" toolbar takes over recording; press again (or release) to finish, and whether a cancel button appears is up to that toolbar.
+- Pressing the read-aloud key while recording only shows a hint that recording is in progress; it does not interrupt dictation. The plugin does not steal focus or scrolling while you edit or click around.
 
-You never have to type a key: click the field and press the combination; pressing `Esc` during capture only cancels the capture. A permanent note sits under the key row and switches to "Press the combination you want; press Esc to cancel" while capturing.
+### Mutual exclusion with read aloud
 
-## Read aloud
+- While recording, the read-aloud key only shows a hint and does not read.
+- While read aloud is playing, the dictation key stops playback first, then starts recording.
 
-The read-aloud key is set on its own card (row title "Read-aloud key") and does not interfere with the dictation key; the interaction is identical (capture, manual input, clear, set as default, restore default), and saving checks the official catalog the same way. The two keys cannot be the same: whichever is saved second is refused, and while they are equal the page keeps saying so until one changes. Nothing is bound by default.
+### Turning dictation off
 
-Once bound, the key controls playback: from idle it reads the **latest finished assistant reply in the current session**; a short press while playing (released within 0.6 s) is a real pause — the audio freezes in place, press again to resume; holding the key (about 0.6 s) stops in any state. The action runs on release, since the long press needs the full gesture; focus and scrolling are never touched. Playback comes from the official "Read aloud" component (bundled with DeepSeek Harness, verified on **0.2.3-alpha.3**; earlier versions are unverified — without that component the key is not claimed and only a short hint appears).
-
-Read aloud itself is performed by the official "Read aloud" component. That component currently **offers cloud synthesis only and has no local model**: enabling read aloud or using continuous playback produces synthesis charges (continuous playback is billed per reply), settled by DSH and the service provider, **not by this plugin** — enable it only if you accept that.
-
-Recording and reading are mutually exclusive: pressing the read-aloud key while recording only shows a hint; pressing the dictation key while playing stops playback first. When the session has no readable reply, when a reply has no readable text, or when synthesis fails, a matching hint appears.
-
-A draggable ball sits at the bottom-right of the composer; drag it anywhere in the window and the position is remembered on this machine. What is stored is the distance to the nearest edges, so the ball follows the edges when the window is maximized or restored instead of staying at one pixel position and covering content. Clicking it opens the list of readable replies, which is anchored to the ball's bottom-left; if the window is too small the ball is moved back first:
-
-- click a row to start from that reply, click the playing row to stop;
-- with Continuous playback on, clicking a row reads from there to the end — each reply is synthesized separately, so the note next to it says you are billed per reply;
-- "Load earlier" pulls older history in;
-- above the action bar sits a transport row — Previous / Play·Pause / Stop / Next — which moves one reply from the one now playing (following the Continuous switch) and greys out at the edges; pause is a real pause: the audio freezes in place and resumes where it stopped;
-- the magnifier in the title bar opens a search field that filters by reply text, order number or message id, shows "N of M matched", starts the first match on Enter and clears on Esc;
-- the header stays pinned at the top of the panel and the action bar (transport + Load earlier / Continuous playback) at the bottom — only the list in the middle scrolls;
-- the panel's backdrop opacity is adjustable with a slider (0–100) under Settings → Voice read-aloud settings → Panel opacity, effective immediately once saved; only the backdrop fades — text and borders stay put, so the panel never fully disappears;
-- the Voice read-aloud settings card also carries four floating-window entries: **Dock open mode** (dropdown: Always visible / Hotkey / Hidden) plus three hotkeys (**Dock open hotkey**, **Previous entry hotkey**, **Next entry hotkey**). Always visible keeps the ball on screen; Hotkey hides the ball and lets the dock-open hotkey toggle the panel; Hidden hides the ball and disables the previous/next hotkeys (the read-aloud key itself is untouched). Switching takes effect immediately.
-- the dock-open hotkey row only appears under Hotkey; the previous/next rows are always shown and grey out under Hidden. All three accept keyboard combinations and mouse side buttons and fire on press — no long-press semantics;
-- choosing Hotkey before the dock-open hotkey is bound keeps the ball visible (same as Always visible) and the card says so; once the hotkey is bound the ball hides and the hotkey toggles the panel;
-- the previous/next hotkeys mirror the panel transport keys: they move one reply from the one now playing and follow the Continuous switch, and do nothing when idle, while another session plays, or at a list edge. With the panel open they follow the filtered list; if the panel was never opened they read the current session window fresh. While recording they only show a hint; toggling the panel is not restricted by recording;
-- opening the list only reads replies that already exist in the session, so it costs nothing by itself;
-- clicks, scrolling and the context menu inside the panel are left alone, and a side-button hotkey does not start recording there;
-- with the panel open, pressing the mouse (including the right button) outside the panel and the ball closes it automatically; presses that start on the ball don't count — the ball itself still toggles on click.
-
-When the official "Read aloud" component is missing or disabled, the read-aloud key is not claimed and only a short hint appears; dictation is unaffected. Disabling this plugin stops both.
+With the 「语音输入设置」 switch off: the dictation key stops claiming input (the combination goes back to the interface), any recording, silence analysis and auto-send countdown stop, the card fades and the status line says "Off". Read aloud is unaffected. Turning it back on restores everything immediately.
 
 ## Silence auto-stop (Press-once mode only)
 
-Off by default. **Available only in Press-once mode**; in Long press to talk it is greyed out and does nothing. When enabled, a recording started by the trigger in Press-once mode stops and transcribes itself after speech has started and then stayed quiet for the configured duration:
+Off by default. **Only available in Press-once mode**; in Long press to talk mode the option is greyed out and does nothing. When on, a recording started by the key in Press-once mode keeps listening after you start speaking, then stops and transcribes once the configured stretch of continuous silence has passed:
 
-- **Speech must come first**: only silence after confirmed speech counts, so a recording never stops just because nothing was said yet.
-- Duration: presets 1, 1.5, 2, 3, 4 and 5 seconds, default 2; click Manual settings at the start of the row to type 1–30 seconds (one decimal place).
-- Long press to talk does not use it: releasing already ends the recording; recordings started from the microphone button are not taken over either.
-- Analysis opens a second microphone path that never connects to the speakers and does not change the official recording's echo cancellation; if the microphone is refused or analysis fails, the plugin says so once and gives up while the recording continues.
-- This is a lightweight energy check, not a speech model. Sustained loud background noise can be mistaken for speech; turn it off in noisy places.
-
-Before recording starts, the plugin gives focus back to the composer and folds the caret to the end. If focus is already inside the composer, the caret and selection are left alone — that way the official transcription has a definite insertion point.
+- **You must speak first**: only silence after confirmed speech counts, so pressing the key and staying quiet never auto-stops and a recording is not cut off right after it starts.
+- Duration: presets of 1, 1.5, 2, 3, 4 and 5 seconds, 2 by default. Use Manual settings at the start of the row to type 1–30 seconds (one decimal place).
+- Not used in Long press to talk (releasing already ends it), and not used for recordings started from the microphone button.
+- Analysis opens a separate microphone stream, never feeds the speakers, and does not change the official recording's echo cancellation. If the microphone is denied or analysis cannot start, the plugin shows one hint and gives up; the recording continues.
+- This is a lightweight energy-based judgement, not a speech model. Sustained loud background noise may count as speech; turn it off in noisy environments.
 
 ## Send after transcription
 
-Off by default. When enabled, the draft is sent through the **current session's submit interface** after transcription finishes and an optional delay. "Send when busy" decides what happens while the agent is busy:
+Off by default. When on, the plugin sends the draft through **the current session's submit action** after transcription and an optional delay. Busy behaviour decides what happens while the agent is working:
 
-- **Queue** (default): calls the session submit interface, so the message joins the queue while busy.
-- **Interrupt**: reads the DSH setting "sending while busy". When that setting is Queue, the plugin simulates Ctrl+Enter (⌘+Enter on macOS) to interrupt once; when it is Steer, it simulates a plain Enter. No manual setting change is needed. If the setting cannot be read, nothing is sent; when the editor is unavailable it falls back to the submit interface (which may queue).
+- **Queue** (default): calls the submit action; the message queues while the agent is busy.
+- **Steer**: reads the DSH setting "Send behaviour while busy". When that setting is Queue, it synthesises Ctrl+Enter (⌘+Enter on macOS) to steer past the queue; when it is Steer, it presses Enter. No manual setting change is needed. If the setting cannot be read, the plugin does not send; if the editor is unavailable, it falls back to the submit action (which may queue).
 
 Sending rules:
 
-- The delay uses presets: `Immediately`, 1, 3, 5, 7 and 10 seconds; click Manual settings for 0–120 seconds (`0` sends immediately).
-- Press `Esc` during the countdown to cancel; starting a new recording, switching the dictation card off, or changing sessions cancels it too.
-- Only recordings started by this plugin's shortcut are handled; ones started from the microphone button are ignored.
-- Sending only happens after the transcribing phase was observed and the draft revision advanced with non-empty content. Editing the draft or attachments during the delay, a disconnected editor, a cancelled dictation or an error state all prevent sending.
-- On older interfaces without draft state or a submit interface, the shortcut still works but auto-send stays off.
+- Delay presets: Immediately, 1, 3, 5, 7 and 10 seconds; Manual settings accepts 0–120 seconds (`0` means immediately).
+- During the delay, press `Esc` to cancel; starting a new recording, turning the dictation switch off, or switching sessions cancels it too.
+- Only recordings started by this plugin's key are handled; recordings started from the microphone button never trigger it.
+- It only sends after observing the transcription phase and after the draft revision advanced with non-empty content. If the draft or attachments change during the delay, the editor disconnects, voice input is cancelled, or the component reports an error, nothing is sent.
+- On older interfaces without draft state or a submit action, the key still works but auto-send stays off.
 
-## When the voice plugin is unavailable
+## Read aloud
 
-This plugin depends on "Voice input". When that plugin is missing or disabled:
+The read-aloud key is configured on the 「语音朗读设置」 card, independently of the dictation key, with the same interactions (capture, manual settings, clear, set as default, restore default) and the same official-catalogue check before saving. The two keys cannot be the same: a duplicate is refused, and while they are equal the settings page keeps showing a conflict hint until one of them changes. Unbound by default.
 
-- The shortcut does not respond and does not claim the key (the combination goes to the interface as usual).
-- The first row of the status list says Missing or Disabled: when missing you can copy the package name, when disabled an Enable button sits next to it.
-- Pressing the shortcut shows a one-time note under the composer with an Enable or Open plugin entry.
-- Re-enabling "Voice input" restores everything without reinstalling this plugin.
+Once bound, the key controls playback: from idle it reads the **latest finished assistant reply in the current session**; while playing, a short press (released within 0.6 s) is a true pause — the voice freezes in place and the next press resumes; holding it (about 0.6 s) stops in any state. Actions run on release, so a long hold needs the full gesture; focus and scrolling are never touched. The content comes from the official "Read aloud" component (bundled with DeepSeek Harness, verified on **0.2.3-alpha.3**; older versions are untested — without the component the key claims nothing and only shows a one-line reason).
 
-Read-aloud depends on the official "Read aloud" component. When that component is missing or disabled:
+Read aloud itself is performed by the official "Read aloud" component. It currently **offers cloud synthesis only — there is no local model**: enabling read aloud or using continuous playback produces synthesis charges (continuous playback is billed per reply), settled by DSH and the service provider, **not by this plugin**; enable it only if you accept that.
 
-- The read-aloud key is not claimed; pressing it only shows "Read-aloud plugin is not enabled, so the read-aloud shortcut is unavailable" under the composer, and the combination goes to the interface as usual.
-- The second row of the status list, "Read-aloud component", says Missing or Disabled; the floating ball is hidden while read-aloud is off.
-- Dictation is completely unaffected — its key, silence auto-stop and auto-send keep working.
-- Enabling "Read aloud" in the plugin list restores read-aloud automatically, without restarting this plugin (the state is also re-checked when the window regains focus).
+Recording and read aloud exclude each other: pressing the read-aloud key while recording only shows a hint, and pressing the dictation key while playing stops playback before recording starts. When the session has no readable reply yet, a reply has no readable text, or synthesis fails, a matching hint appears.
 
-If the configuration form cannot be read, the Load self-check row says the client needs a restart instead of leaving the page blank. When the interface part did not mount at all, that row says so as well.
+A round ball sits at the bottom-right of the composer. Drag it anywhere in the window; the position is remembered on this machine and is restored next time. The position is stored as distances from the window edges, so the ball follows the edges when the window is maximised or restored instead of staying at its old pixel position and covering content. Clicking it opens the "Readable replies" list, which is placed below-left of the ball and moves the ball back in first if the window is too small:
+
+- Click a row to read from there; click the row already playing to stop.
+- With Continuous playback on, clicking a row reads from it to the end — each reply is submitted for synthesis separately, hence the per-reply billing note.
+- Load earlier brings older history in.
+- Above the footer there is a playback row: Previous / Play·Pause / Stop / Next, moving one reply relative to the one playing (following the Continuous playback switch), greyed out at the ends. Pause is a true pause — the voice freezes and resumes without restarting.
+- The magnifier in the title bar opens search: filter by reply text, ordinal or message id, with "N matches / M total" on the right; Enter plays the first match, Esc clears.
+- The title bar stays pinned to the top and the footer (playback row + Load earlier / Continuous playback) to the bottom, while a long list scrolls in between.
+- Panel opacity is adjustable in the settings page under 「语音朗读设置 → 播放列表透明度」 (0–100) and applies immediately; it only affects the background, not text or borders, and the panel stays legible even at 0.
+- The same card has four floating-window entries: **Open mode** (Always visible / Show by key / Hidden) and three keys (**Open panel key**, **Previous key**, **Next key**). Always visible: the ball stays. Show by key: the ball is hidden and the Open panel key toggles the panel. Hidden: the ball is hidden and Previous/Next do nothing (the read-aloud key still reads the latest reply). Switching modes takes effect immediately.
+- The Open panel key row appears only in Show-by-key mode; Previous and Next always appear and are greyed out when Hidden is selected. All three accept keyboard combinations and mouse side buttons and act on press (no long-press semantics).
+- If Show by key is selected while the Open panel key is unbound, the ball temporarily behaves as Always visible and the card explains this; once the key is bound, the ball hides and the key toggles the panel.
+- Previous and Next behave like the transport buttons: they move one reply relative to the one playing, following Continuous playback, and do nothing when idle, when another session is playing, or at the ends. While the panel is open they follow its filtered list; if it was never opened they read the current session window. They refuse with a hint while recording; opening the panel is not restricted by recording.
+- Opening the list only reads replies that already exist in the session and costs nothing by itself.
+- Clicks, scrolling and right-clicks inside the panel are never captured by the plugin, and side-button hotkeys do not start recording there.
+- Clicking outside the panel and the ball (including right-click) closes the panel; dragging from the ball does not, and clicking the ball still toggles the panel.
+
+If the official "Read aloud" component is missing or disabled, the read-aloud key claims nothing and only shows a one-line reason; dictation is unaffected. Disabling this plugin stops both.
+
+## Status and colours
+
+The top of the settings page is a status checklist; start there:
+
+- **Voice input component**: whether the upstream "Voice input" is ready; when missing you can copy the package name, when disabled an Enable button sits next to it.
+- **Read-aloud component**: whether the official component is installed and enabled.
+- **Dictation key**: bound / unbound / invalid syntax.
+- **Read-aloud key**: same; unbound does not affect dictation.
+- **Shortcut check**: conflicts in the official shortcut catalogue, plus duplicate or invalid keys.
+- **Load self-check**: whether the plugin's UI mounted correctly.
+
+The composer icon colour comes from the same source and answers "can the components be used":
+
+- **Teal**: both sides work.
+- **Blue**: only dictation works (read aloud missing or switched off is not a fault).
+- **Purple**: only read aloud works (dictation switched off).
+- **Amber**: needs attention — one component is broken, or a key is invalid, duplicated or taken by the official catalogue.
+- **Red**: both sides are broken.
+- **Grey**: both features are switched off.
+
+Unbound keys, invalid keys and shortcut conflicts add a note next to the icon; invalid, duplicate or taken keys also turn it amber. The settings navigation entry shows ⚠ at the end when anything needs attention, and clicking the composer icon still lands on this section.
+
+## Key rules
+
+- A key is one main key plus optional modifiers joined with `+`, case-insensitive, for example `ctrl+F8`, `meta+shift+D`, `F9`.
+- **Modifiers are optional**; a bare key saves fine (for example `F9`, `d`, `/`). Note that a bare letter, arrow or common symbol competes with typing and caret movement. **A modifier alone (Shift, Ctrl, Alt, ⌘) is not a key**, and **Shift alone is not accepted as a modifier either**: `Shift+any key` (letter, symbol, function key, mouse button) is refused, while a three-key combination that also has Ctrl, Alt or ⌘ saves. On the web, missing modifiers are rejected by the official shortcut catalogue.
+- Mouse buttons keep a minimal rule: **left and middle buttons need a modifier** (they must remain usable for clicking); **side buttons (`mouse4` back, `mouse5` forward) work bare**; on desktop **right button (`mouse3`) also works bare**, firing without the context menu (the web version still needs a modifier so the browser keeps its context menu).
+- Available keys: `F1`–`F24`, letters, digits, symbol keys, arrows, `Home`/`End`, `PgUp`/`PgDn`, `Ins`/`Del`, `Space`, `Tab`, `Enter`.
+- The numeric keypad has its own names: `num1`–`num0`, `num+` `num-` `num*` `num/` `num.`, `numenter`, `numequal`, `numcomma`. The main number row and the keypad do not affect each other; the main plus key can be written `ctrl++` or `ctrl+plus` (shown as `Ctrl+Shift+=`).
+- Mouse buttons: `mouse1`–`mouse5` (1 left, 2 middle, 3 right, 4 back, 5 forward), also `middle`/`back`/`forward`. Browser back/forward are the browser's own actions and cannot be intercepted on the web; prefer a modifier with side buttons there, or use the desktop app.
+- **Saving reads the official shortcut catalogue**: a conflict with a DSH built-in command (such as "Open settings"), or a key the official catalogue marks reserved, unsupported on web, or requiring a modifier, is refused with a reason. The check runs as soon as a complete key is captured or typed, and when restricted the field turns red and Save / Set as default are disabled. Saving is allowed when the catalogue service is unavailable, with an explicit note "Cannot check the official shortcut catalogue right now" (bare keyboard keys still require a modifier in that case, so typing is not swallowed). Keypad keys and keys the official catalogue cannot map keep the plugin's own minimal rules.
+- The five shortcuts (dictation, read aloud, open panel, previous, next) share one exclusion table: saving compares against the other four saved values, refuses duplicates and names the function that already owns the combination. Keys currently hidden from the UI still occupy their combination. Clearing and restoring defaults are unaffected.
+- If the official catalogue later gains a command for a saved combination, the plugin only reports "already taken" and never unbinds the key automatically; whether to change it is up to you.
+- Mouse buttons are always shown in Chinese (左键 / 中键（滚轮）/ 右键 / 下侧键 / 上侧键) while keyboard keys keep their keycap names (`PgUp`, `Ins`, `Space`). The field shows exactly what is written to the config, and hand-written Chinese mouse names are accepted.
+
+You do not type keys by hand: click the field and press the combination to capture it; `Esc` during capture only cancels the capture.
+
+## When dependencies are unavailable
+
+This plugin depends on the "Voice input" plugin. When it is missing or disabled:
+
+- The key does nothing and claims nothing (the combination goes to the interface).
+- The first status row says "Not installed / Disabled": copy the package name when missing, or click the Enable button when disabled.
+- Pressing the key shows a one-time note under the composer with an Enable or Open plugins link.
+- Once "Voice input" is enabled again everything resumes; no reinstall is needed.
+
+Read aloud depends on the official "Read aloud" component. When it is missing or disabled:
+
+- The read-aloud key claims nothing and only shows "Read-aloud plugin is not enabled; the shortcut is unavailable"; the combination goes to the interface.
+- The second status row says Not installed / Disabled; the ball is hidden while read aloud is off.
+- Dictation is completely unaffected: key, silence auto-stop and auto-send keep working.
+- Enabling "Read aloud" in the plugin list restores it without restarting this plugin (the state is also re-checked when the window regains focus).
+
+When the config form cannot be read, the Load self-check row says a client restart is needed instead of leaving a blank area. If the plugin's UI did not mount, the same row says so.
 
 ## Known limitations
 
-- "Voice input" does not expose a definite "text inserted" event yet, so auto-send remains a conservative inference from the transcribing phase, draft revision and content change; when it cannot be sure, it does not send.
-- Auto-send is bound only to session input slots that provide `useInput` / `inputActions`; interface changes may disable it.
-- Diagnostic state is written into the window title (`·voice:<state>`); session navigation overwrites that suffix, so do not rely on it as a long-term indicator.
-- Code of a disabled plugin does not run, so "this plugin is disabled" cannot be shown in the interface — only in the plugin list.
-- Mouse4/Mouse5 are treated as back/forward by browsers and pages cannot reliably cancel them; use the desktop app or add a modifier on the web.
-- Long press to talk depends on the voice toolbar rendering its cancel/stop button; if the toolbar never appears, the plugin can only ask you to stop manually.
-- Silence auto-stop uses an energy check, so sustained loud noise can be mistaken for speech.
-- The floating ball is an element drawn inside the window; it cannot float above other applications like a desktop widget, and it hides together with the window.
-- The "Settings" link in the dialog or badge opens Settings and selects this section directly; if the host settings shell is unavailable it falls back to clicking the UI entry, which may occasionally land on the settings home.
-- Continuous playback synthesizes reply by reply, so a long session keeps costing money; switch it off when you do not need it.
-- The official "Read aloud" component offers cloud synthesis only and has no local model; dictation's local/cloud mode is decided by the official voice plugin. Both kinds of charges are settled by DSH and the service provider, unrelated to this plugin.
+- "Voice input" does not expose an explicit "text inserted" event, so auto-send remains a conservative inference from the transcription phase, draft revision and content changes; if it cannot be sure, it does not send.
+- Auto-send only binds to composer slots that provide `useInput` / `inputActions`; interface changes may disable it.
+- Diagnostic state is written to the window title (`·voice:<state>`); session navigation overwrites that suffix, so do not rely on it.
+- A disabled plugin runs no code, so "this plugin is disabled" cannot be shown in the UI; it is only visible in the plugin list.
+- On the web, Mouse4/Mouse5 are the browser's back/forward and page scripts cannot reliably cancel them; use the desktop app or add a modifier for bare side buttons.
+- Long press to talk depends on the voice toolbar rendering its cancel/stop button; if it never appears, the plugin shows a hint to stop manually rather than guessing.
+- Silence auto-stop uses energy detection, so sustained loud background noise may count as speech.
+- The ball is a UI element drawn inside the window; it cannot float above other applications, and it hides when the window is minimised.
+- The Settings action in the setup dialog or on the icon opens the settings page and selects this section; if the host settings shell is unavailable it falls back to clicking the interface entry, which may occasionally land on the settings home.
+- Continuous playback synthesises each reply separately, so long sessions keep incurring charges; turn it off when not needed.
+- The official "Read aloud" offers cloud synthesis only, with no local model; dictation's local/cloud mode is decided by the official voice plugin. Both kinds of charges are settled by DSH and the service provider and are unrelated to this plugin.
 
 ## Compatibility
 
-- DeepSeek Harness `>=0.2.1-rc.1 <0.3.0-0`.
-- The read-aloud path requires the official "Read aloud" component in the installation (verified on `0.2.3-alpha.3` and later); on older versions it degrades as expected while dictation keeps working.
-- `0.2.1-rc.1` lacks `pluginNavigation.openList` (added in 0.2.2), so "open plugin list" does not navigate there; everything else works.
+- DeepSeek Harness `>=0.2.1-rc.1`.
+- Read aloud requires the official component in the installation (verified on `0.2.3-alpha.3` and later); on older versions it degrades as described and dictation is unaffected.
+- `0.2.1-rc.1` lacks `pluginNavigation.openList` (added in 0.2.2), so "Open plugin list" does nothing there; everything else works.
 
 ## License
 
