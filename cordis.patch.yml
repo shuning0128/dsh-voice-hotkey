@@ -1,7 +1,6 @@
 - insert:
-    # 两个组件各自是独立的包，所以两行都是「裸包名」行：每行的标题、描述、图标
-    # 来自那个包自己的 package.json 与 locale/，浏览器半也挂在那个包自己的行上。
+    # 单包单行：本包同时提供「语音输入」与「朗读」两项功能，浏览器半挂在这一行上
+    # （宿主只把浏览器半挂在说明符恰为裸包名的 Loader 行），设置卡由 bundle 级
+    # 配置页渲染。朗读不是独立组件，没有自己的开关；插件总开关是唯一的总闸。
     - id: voice-hotkey
-      name: '@shuning0128/dsh-voice-hotkey-voice'
-    - id: voice-read-aloud
-      name: '@shuning0128/dsh-voice-hotkey-read-aloud'
+      name: '@shuning0128/dsh-voice-hotkey'

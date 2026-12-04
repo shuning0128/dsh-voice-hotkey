@@ -97,7 +97,7 @@ function toOfficialBinding(binding) {
   let code
   if (/^[a-z]$/u.test(key)) code = 'Key' + key.toUpperCase()
   else if (/^[0-9]$/u.test(key)) code = 'Digit' + key
-  else if (/^f([1-9]|1[0-2])$/iu.test(key)) code = key.toUpperCase()
+  else if (/^f([1-9]|1[0-9]|2[0-4])$/iu.test(key)) code = key.toUpperCase()
   else code = OFFICIAL_CODES[key]
   if (code === undefined) return null
   const modifiers = []
@@ -121,7 +121,7 @@ function sameBinding(a, b) {
   if (a.code !== undefined || b.code !== undefined) return a.code === b.code
   return a.key === b.key
 }
-const FUNCTION_KEY = /^f([1-9]|1[0-2])$/u
+const FUNCTION_KEY = /^f([1-9]|1[0-9]|2[0-4])$/u
 // 反向表：录制按键时要先把浏览器报的 event 变回可保存的写法。
 const NAME_BY_KEY = (() => {
   const table = {}
@@ -157,7 +157,7 @@ function eventToHotkey(event, isMouse) {
   } else {
     const code = typeof event.code === 'string' ? event.code : ''
     if (NUMPAD_NAME_BY_CODE[code] !== undefined) key = NUMPAD_NAME_BY_CODE[code]
-    else if (/^F([1-9]|1[0-2])$/u.test(event.key || '')) key = event.key.toLowerCase()
+    else if (/^F([1-9]|1[0-9]|2[0-4])$/u.test(event.key || '')) key = event.key.toLowerCase()
     else if (NAME_BY_KEY[event.key] !== undefined) key = NAME_BY_KEY[event.key]
     else if (typeof event.key === 'string' && event.key.length === 1) key = event.key.toLowerCase()
   }
@@ -226,7 +226,6 @@ function parseHotkeyDetailed(text) {
     else if (part === 'alt' || part === 'option') binding.alt = true
     else if (part === 'shift') binding.shift = true
     else if (FUNCTION_KEY.test(part)) binding.key = part.toUpperCase()
-    else if (/^f(1[3-9]|2[0-4])$/u.test(part)) return { error: '不支持 F13 及以上的功能键，请改用 F1–F12' }
     else if (MOUSE_KEYS[part] !== undefined) binding.mouse = MOUSE_KEYS[part]
     else if (NUMPAD_KEYS[part] !== undefined) binding.code = NUMPAD_KEYS[part]
     else if (NAMED_KEYS[part] !== undefined) binding.key = NAMED_KEYS[part]
@@ -236,6 +235,11 @@ function parseHotkeyDetailed(text) {
     else return { error: '看不懂这个按键：' + part }
   }
   if (binding.key === '' && binding.code === undefined && binding.mouse === undefined) {
+    // 只有修饰键（`shift`、`ctrl`、`ctrl+shift`）：单独按修饰键不能算一个键位。
+    // Shift 尤其危险——用户想切大小写、按慢了，独立监听会把整段输入吞掉。
+    if (parts.length > 0) {
+      return { error: '修饰键不能单独当快捷键，请再按一个字母、功能键、小键盘键或鼠标键' }
+    }
     return { error: '缺少按键，例如 ' + DEFAULT_INPUT }
   }
   // 手写的 Shift 后字符（`ctrl++`、`ctrl+?`、`ctrl+!`）统一归一成
@@ -245,16 +249,25 @@ function parseHotkeyDetailed(text) {
     binding.key = shiftedBase
     binding.shift = true
   }
-  // 每个键位都必须带 Ctrl / Alt / ⌘：Shift 单独当修饰键只会命中正常打字（Shift+字母、
-  // Shift+符号），而裸按功能键或符号键也会和编辑器、浏览器自带行为撞车。
-  // 例外是鼠标侧键（4 后退 / 5 前进）：它们平时什么都不做，单按没有冲突。
-  // 桌面壳里右键（mouse3）同样闲置，允许单按；配套在触发后吞掉 contextmenu，
-  // 否则右键一按菜单就弹出来。网页版仍要求右键配修饰键（浏览器要留着开菜单）。
-  const bareMouse = binding.mouse !== undefined
-    && (binding.mouse >= 3 || (binding.mouse === 2 && !IS_WEB))
-  if (!bareMouse && !(binding.ctrl || binding.meta || binding.alt)) {
-    return { error: '键位必须带 Ctrl、Alt 或 ⌘；Shift 不算，光按会和打字/快捷键冲突（'
-      + (IS_WEB ? '鼠标侧键可以单按' : '鼠标侧键、右键可以单按') + '）' }
+  // Shift 只作叠加，不单独出面：Shift+字母/符号和正常输入、输入法候选
+  // 分不开，录下来也容易和「Shift 是附加修饰」混淆。需要 Shift 的组合
+  // 仍然可以写 ctrl+shift+…，这里只拒绝「只有 Shift」。
+  if (binding.shift && !binding.ctrl && !binding.meta && !binding.alt) {
+    return { error: 'Shift 不能单独使用，请搭配 Ctrl、Alt 或 ⌘' }
+  }
+  // 键盘键位不再限制修饰键：桌面端官方目录本来就不校验，网页端的
+  // 「零修饰键」由官方 issue（modifier-required）在保存时拦。
+  // 本地只给鼠标留最小规则——鼠标不在官方快捷键体系里（官方只认键盘），
+  // 左键、中键是界面点击，单按会把点击抢走；网页版右键要留给浏览器菜单，
+  // 桌面版右键单按则配合吞掉 contextmenu。侧键平时什么都不做，可以单按。
+  if (binding.mouse !== undefined) {
+    const needsModifier = binding.mouse === 0 || binding.mouse === 1
+      || (binding.mouse === 2 && IS_WEB)
+    if (needsModifier && !(binding.ctrl || binding.meta || binding.alt)) {
+      return { error: IS_WEB
+        ? '网页版鼠标左键、中键、右键都要配 Ctrl、Alt 或 ⌘；侧键可以单按'
+        : '鼠标左键、中键要配 Ctrl、Alt 或 ⌘；右键、侧键可以单按' }
+    }
   }
   return { binding }
 }

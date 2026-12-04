@@ -1,53 +1,55 @@
 # 开发说明（给接手的人或 AI）
 
-这是一个 DeepSeek Harness（DSH）插件。仓库里是**三个包**：一个 bundle 加两个组件包，
-和官方 `dsh-read-aloud-bundle` 同一种结构。纯 JS，无构建步骤。改动前先读完这份说明。
+这是一个 DeepSeek Harness（DSH）插件。仓库里是**一个包**：`cordis.patch.yml` 插一行，
+同一个包里既有 Host 半（`index.js`）也有浏览器半（`client.js`）。纯 JS，无构建步骤。
+改动前先读完这份说明。
 
 ## 结构
 
 | 文件 | 作用 |
 | --- | --- |
-| `package.json` | **bundle 包**（`@shuning0128/dsh-voice-hotkey`）的清单：`dsh.bundle.patch` 指向 patch，依赖两个组件包；**没有 `dsh.client`**，也没有 Loader 行——它只负责安装与「插件列表/详情页头部」的标题、描述、图标。 |
-| `index.js` | bundle 的占位入口（`name` + 空 `apply`）。没有任何 Loader 行引用它，保留只为「有人按包名导入本包」时不炸。 |
-| `cordis.patch.yml` | 往 profile 里插入**两行**，两行的 `name` 都是组件包自己的**裸包名**：`voice-hotkey` → `@shuning0128/dsh-voice-hotkey-voice`、`voice-read-aloud` → `@shuning0128/dsh-voice-hotkey-read-aloud`。 |
-| `locale/*.json` | bundle 级标题与描述（插件列表、详情页头部用），以及详情页文档路径（`meta.detail`）。 |
-| `icon.svg` | bundle 图标（插件列表、详情页头部用）：麦克风与喇叭各占一半，中间以右上→左下的淡色对角线分开。 |
-| `packages/voice/` | 语音组件包（`…-voice`）：`index.js` Host 半（完整 `Config`，`.volatile()` 让配置实时生效）、`client.js` 浏览器半（`dsh.client` 指向它）、`locale/*.json` 组件标题/描述、`icon.svg` 麦克风图标。 |
-| `packages/read-aloud/` | 朗读组件包（`…-read-aloud`）：`index.js` Host 半（Config 只有 `hotkey`/`defaultHotkey`，字段名与语音组件同名但命名空间分开）、`locale/*.json`、`icon.svg` 喇叭图标。 |
-| `shared/hotkeys.js` | 键位写法的**唯一源**：键位表、鼠标别名、Shift 映射、官方码表、`parseHotkey*`/`displayHotkey`/`matches*`。运行时不发布它，只被内联进两份 `client.js`。 |
-| `scripts/sync-shared.mjs` | 把 `shared/hotkeys.js` 按注释标记内联进两个 `client.js`；`--check` 只校验不写。标记缺失/重复/内容漂移都非零退出。 |
-| `test/harness.mjs` | 单测：用假的 Cordis ctx / DOM / React 同时跑真实的两份浏览器半（`packages/voice/client.js` 与 `packages/read-aloud/client.js`）。 |
+| `package.json` | 本包清单：`dsh.bundle.patch` 指向 patch，`dsh.client` 指向浏览器半（`./client`），依赖只有 `@deepseek-ai/schemastery`。 |
+| `index.js` | Host 半：`name` + 完整 `Config`（听写 9 字段 + `readAloudHotkey`/`defaultReadAloudHotkey`/`readAloudDockOpenMode`/`readAloudDockHotkey`/`defaultReadAloudDockHotkey`/`readAloudPrevHotkey`/`defaultReadAloudPrevHotkey`/`readAloudNextHotkey`/`defaultReadAloudNextHotkey`/`readAloudPanelOpacity`，`.volatile()` 让配置实时生效）+ 空 `apply`。 |
+| `client.js` | 浏览器半：键位监听、录音状态机、自动发送、朗读引擎与播放队列、播放列表与悬浮球、设置页（`settings.section`）、状态清单与启用引导弹窗。 |
+| `cordis.patch.yml` | 往 profile 里插入**一行**，`name` 是本包的**裸包名** `@shuning0128/dsh-voice-hotkey`。 |
+| `locale/*.json` | 包级标题与描述（插件列表、详情页头部用），以及详情页文档路径（`meta.detail`）。 |
+| `icon.svg` | 插件列表、详情页头部、组件行共用的图标：麦克风与喇叭各占一半，中间以右上→左下的淡色对角线分开。 |
+| `shared/hotkeys.js` | 键位写法的**唯一源**：键位表、鼠标别名、Shift 映射、官方码表、`parseHotkey*`/`displayHotkey`/`matches*`。运行时不发布它，只被内联进 `client.js`。 |
+| `scripts/sync-shared.mjs` | 把 `shared/hotkeys.js` 按注释标记内联进 `client.js`；`--check` 只校验不写。标记缺失/重复/内容漂移都非零退出。 |
+| `test/harness.mjs` | 单测：用假的 Cordis ctx / DOM / React 跑真实的 `client.js`（外加 `index.js` 的清单断言）。 |
 | `docs/internal/` | 开发笔记，**不进版本库**（`.gitignore` 里）。 |
 
 ## 跑测试
 
 ```bash
-npm run sync:shared   # 改完 shared/hotkeys.js 后跑：把它内联进两个 client.js
-npm test              # 42 组行为用例，共 419 项断言（pretest 会先校验同步状态）
-npm run check         # node --check 七个入口（含 shared/hotkeys.js 与 scripts/sync-shared.mjs）
+npm run sync:shared   # 改完 shared/hotkeys.js 后跑：把它内联进 client.js
+npm test              # 54 组行为用例，共 530 项断言（pretest 会先校验同步状态）
+npm run check         # node --check 四个入口（index.js、client.js、shared/hotkeys.js、scripts/sync-shared.mjs）
 ```
 
-`test/harness.mjs` 直接读两份 `client.js` 源码并执行，没有打包步骤；键位那一段是生成物，见下条。
+`test/harness.mjs` 直接读 `client.js` 源码并执行，没有打包步骤；键位那一段是生成物，见下条。
 
-## 组件拆分的约定
+## 单包结构下的约定
 
-- 一个 bundle + 两个**独立包**，三个包同版本一起发：先发 `…-voice`、`…-read-aloud`，最后发 bundle（bundle 的 `dependencies` 指向前两个的精确版本）。
-- 朗读组件的配置在 `include:voice-read-aloud` 命名空间，字段名与语音组件同名（`hotkey`/`defaultHotkey`）；客户端按 `READ_ALOUD_ENTRY_IDS` 找命名空间，形状回退判定时**必须排除语音已认领的命名空间**（语音值必有 `autoSend`，朗读值没有）。
-- 设置项按行分开：两个组件半各自注册 `plugins.row.config`（key 是 `@shuning0128/dsh-voice-hotkey#<行 id>`），听写设置只出现在语音那一行、朗读键位只出现在朗读那一行；插件主页（`plugins.bundle.config`）**不再注册任何设置卡**，免得同一份设置在两处出现。行标题因此带宿主的「可点开」样式（悬停下划线 + 右侧箭头），这是注册行级配置页的必然结果。
-- 两个浏览器半之间只有 `window.__dshVoiceHotkeyBridge` 一条通道（谁在录音、谁在朗读、开始/停止朗读、共用的排版助手 `ui`）。`require` 只解析宿主的冻结模块表，两个半**不能互相 import**，公共代码只能在 `shared/hotkeys.js` 里写一份、由脚本内联进两处。
-- **键位写法只改 `shared/hotkeys.js`。** 两个 `client.js` 里 `// >>> shared:hotkeys` 到 `// <<< shared:hotkeys` 之间是生成物：改那里会被下一次同步覆盖，`npm test` 也会因为逐字比对失败而红。改完源跑 `npm run sync:shared`；`prepack`/`prepublishOnly` 会再拦一次（组件包各自的 `prepack` 也指向同一个脚本）。
-- 检测层仍是共享的：一个 client 文件、一份 `internal/service` 监听（挂上和撤下都发事件），`DEPENDENCY_PROBES` 两行（voice/readAloud）；无定时轮询，补测靠窗口聚焦/页面可见。键位监听也是共享的：`createHotkeyDispatcher()` 一份 window 监听，语音与朗读各注册 consumer，组件只留动作语义。
+- 一个包、一行、一份配置：听写与朗读的键位在同一个 `Config` 里（`hotkey` / `readAloudHotkey`），朗读不是独立组件，它依赖官方「语音朗读」组件。两半各有一个软开关（`voiceEnabled` / `readAloudEnabled`），关掉一半不卸载组件、不拦键，但整体停用仍由停用本插件完成。曾经拆成三个包（0.3.0 早期），因为要保住「一个包、一个设置页、一份配置」而合回，备份留在 `dsh-voice-hotkey-backup-0.3.0-packages` 与提交 `1eabd9a`。
+- **设置只有一处入口**：注册 `settings.section`（`id: 'voice-hotkey'`、`label` 为返回「语音输入与朗读」的 thunk、有需要处理的项时末尾跟 ⚠、`order: 120`），一页两张卡（「语音输入设置」「语音朗读设置」）。**不要**再注册 `plugins.bundle.config` / `plugins.row.config`——那会让详情页多出一张卡，或让组件行标题变成带下划线与箭头的入口。
+- **只有一个弹窗**：`SetupDialog`，仅在「组件已启用、听写键位为空」时出现，标题「请先完成必要设置」，正文给「设置」下划线入口，按钮「是 / 稍后」。它不写任何配置；「稍后」本次会话不再打扰（`setupDismissed`）。别再加第二个引导类弹窗。
+- **状态集中在两处、共用一份判定**：设置页顶部的状态清单（两列三行：语音输入组件 / 语音朗读组件、听写键位 / 朗读键位、快捷键检测 / 加载自检）与输入区徽标的颜色，都由 `monitorSummary()` 决定（`MONITOR_COLOURS` 是唯一的色表，设置页底部图例也读它）。颜色表达「有没有需要处理的事」：组件异常、键位写法无效/重复/被官方占用都算（未绑定是默认状态，不算），橙/红与设置入口的 ⚠ 同一口径（`alert` 字段 + `settingsAlertActive()`）。新增检查点时改 `monitorSummary` 与状态清单，别再往输入区或详情页塞红字角标。
+- **两个软开关**：`voiceEnabled` / `readAloudEnabled` 只停用功能，不卸载组件；关掉的一半不拦键、不弹提示、悬浮球隐藏，卡片变淡，状态清单写「已关闭」并用次要色（不按故障处理）。新增功能时要一并接这两个开关。
+- 朗读组件缺席是正常状态：`readAloudBundleKind` 由插件管理器读 `@deepseek-ai/dsh-read-aloud-bundle` 得出（`on`/`off`/`missing`/`unknown`），只有「装着、开着、服务却不在」才报 `语音朗读异常`；查不到就当正常，不瞎猜。
+- 检测层一份：一个 `internal/service` 监听（挂上和撤下都发事件），`DEPENDENCY_PROBES` 两行（voice/readAloud）；无定时轮询，补测靠窗口聚焦/页面可见。键位监听也是共享的：`createHotkeyDispatcher()` 一份 window 监听，听写与朗读各注册 consumer。
+- **键位写法只改 `shared/hotkeys.js`。** `client.js` 里 `// >>> shared:hotkeys` 到 `// <<< shared:hotkeys` 之间是生成物：改那里会被下一次同步覆盖，`npm test` 也会因为逐字比对失败而红。改完源跑 `npm run sync:shared`；`prepack`/`prepublishOnly` 会再拦一次。
 - 设置页空着先看自检：座位服务（`slots`）与 `configForms` 的注入都是异步就绪的，`selfCheck` 给 4 秒窗口（`SELF_CHECK_MS`），到时仍没有结论的记成失败并在页顶说一句人话；新增座位或表单依赖时一并接入自检，别再让界面「静默空着」。
-- 展示文案与图标：插件列表与详情页头部读 bundle 包的 `locale/*.json` + `icon.svg`；每个组件行读**它自己那个包**的 `locale/*.json` + `icon.svg`（宿主对裸包名行会读 `package.json`，对子路径行只认子路径资源）。所以三处图标可以各不相同，也不需要「空壳行」。
-- **浏览器半只挂在 name 恰为裸包名的 Loader 行上。** `dsh-client-modules` 的 `exactPackageSpecifier()` 只认裸包名（`@scope/name` 两段），子路径行永远不带浏览器半。0.2.5 早期把语音组件挪到 `…/voice` 子路径、删掉包根行，`client.js` 整个没组合，配置卡、角标、输入区提示全部消失，而 Host 半照常运行——症状极易误诊。后来的做法是「一个包 + 一行空壳承载行」；0.3.0 起改成拆包：`client.js` 住在 `…-voice` 包里，那个包的裸包名行同时承载浏览器半与语音设置项，于是没有多余行。**不要再把 client.js 挪到子路径行，也不要给组件行改成子路径 name。**
+- 展示文案与图标：插件列表、详情页头部与组件行读的都是本包的 `locale/*.json` 与 `icon.svg`（单包下三处必然同图标，这是取舍）。
+- **浏览器半只挂在 name 恰为裸包名的 Loader 行上。** `dsh-client-modules` 的 `exactPackageSpecifier()` 只认裸包名（`@scope/name` 两段），子路径行永远不带浏览器半。0.2.5 早期把语音挪到 `…/voice` 子路径、删掉包根行，`client.js` 整个没组合，配置卡、角标、输入区提示全部消失，而 Host 半照常运行——症状极易误诊。**不要把本包的 Loader 行改成子路径 name。**
 - 调 profile 时注意：profile `cordis.patch.yml` 的行级条目若写了 `name` 就是断言，名字对不上那条 patch 会被静默跳过（配置看着还在、其实没应用）。改包名时必须同步改那里。
-- 本地 `link:` 安装时，profile 只软链了 bundle，npm 不会替 link 目标安装依赖，所以 `…-voice` 与 `…-read-aloud` 也必须各有一条 `link:` 依赖（或从 npm 正常安装，由 npm 自动装齐）。
-- **bundle patch 里的行是从 bundle 的真实目录解析的**，不是从 profile：行名是不带路径的裸包名时，`import` 的 base 是 bundle 包解析 symlink 之后的真实路径（`D:\Wizard\…\dsh-voice-hotkey\`）。所以本地用 `link:` 开发时，仓库自己的 `node_modules/@shuning0128/` 里也要有 `…-voice`、`…-read-aloud` 两个链接，否则 DSH 启动会报 `2 entries did not activate … ModuleNotFoundError: Cannot find package '@shuning0128/dsh-voice-hotkey-voice'`。从 npm 正常安装时不用管：npm 会把两个组件包装在 profile 的 `node_modules` 下，正好是 bundle 真实目录的上级。
+- 本地 `link:` 安装只有一个链接（`@shuning0128/dsh-voice-hotkey` → 本仓库），profile 与仓库两侧都不用再链组件包。
+- **patch 里的行是从包的真实目录解析的**，不是从 profile：行名是裸包名时，`import` 的 base 是解析 symlink 之后的真实路径。所以本地 `link:` 开发时，本仓库的 `node_modules` 必须能解析到自己的依赖（`@deepseek-ai/schemastery`），否则 DSH 启动会报 `ModuleNotFoundError`。
 
 ## 必须守住的约束
 
 1. **不加运行时依赖。** 除了 `@deepseek-ai/schemastery`（Host 端 schema）。`react` 与 `@deepseek-ai/dsh-client-ui-primitives` 由宿主提供，且 primitives 时必须 `try/catch require`（它不一定存在）。
-2. **不写 profile。** 插件无权改自己的启用状态；唯一例外是用户点对话框里的「启用」时调用 `pluginManager.setBundleEnabled`，且只针对语音插件。
+2. **不写 profile。** 插件无权改自己的启用状态；唯一例外是用户点状态清单里的「启用」时调用 `pluginManager.setBundleEnabled`。
 3. **不硬依赖上游服务。** 探测上游服务（语音 `remote.speech`、朗读 `remote.readAloud`，以及以后任何一条）一律走共享检测层：在 `DEPENDENCY_PROBES` 探测表加一行接入，判定统一是 `ctx.get` 可选读取 + `internal/service` 事件（挂上和撤下都发）+ 窗口聚焦/页面可见补测（无定时轮询），绝不用 `ctx.inject` 等待（会导致插件启动失败或界面卡住）。
 4. **文案面向普通用户。** 不出现 npm 包名、服务名、内部术语；术语统一为「未安装 / 未启用」。
 5. **默认不绑定键位。** `PLATFORM_DEFAULT_RAW = ''`，不要改回 `primary+F8`。
@@ -56,11 +58,13 @@ npm run check         # node --check 七个入口（含 shared/hotkeys.js 与 sc
 ## 上游 API 的坑（都踩过）
 
 - 客户端服务按命名空间挂载：要 `ctx.get('remote.pluginManager')`，不是 `ctx.get('remote').pluginManager`。
-- 远程调用返回 `RemoteResult`：`{ ok: true, value }` 或 `{ ok: false, error }`，必须拆一层。
+- 远程调用返回 `RemoteResult`：`{ ok: true, value }` 或 `{ ok: false, error }`，必须拆一层。朗读的 `plan` 走这个形状；`synthesize` 直接给异步流（`for await` 帧），不要再拆一层。
 - 宿主的插件 manifest **没有**兼容性声明字段：`DshManifest` 只有 `manifestVersion`/`bundle`/`profile`/`client`；能不能装只看 `engines.dsh`（它存在时官方完全忽略 peerDependencies），豁免写在 profile 的 `compatibility.json`。别写 `dsh.compatibility`，它不存在也不会生效。
 - `bundle.installed === false` 不代表没装（随包附带但被用户关掉的组合包也会这样）；判断缺失只看 `availability === 'missing'`。
-- `conversation.input.activity` 是 single 槽且已被语音麦克风占用，加不进去；提示挂 `conversation.composer.dock`（两个半各注册自己的一条），图标挂 `conversation.input.right`；朗读目标登记挂 `conversation.chat.assistant-actions`（官方朗读按钮也在这个槽，我们用独立 id `voice-hotkey-read-aloud-target`、order 30 注册一个渲染 null 的探针组件，只登记 `{sessionId, messageId}`）。
-- 朗读通路依赖的 `remote.readAloud` 只在 DSH **0.2.3-alpha.3** 及以上的安装里核实过存在（当前安装 asar 实证 + Runtime.getVersion）；更低版本未验证。没有朗读组件时检测层判不可用、朗读键不拦键只提示，属预期降级——不要为朗读抬高整包 `engines.dsh`，语音功能在旧版仍然可用。
+- 设置页挂 `settings.section`（list 槽）：宿主按 `order` 排序、`label` 显示导航名；该槽的 `icon` 由 `settings.section.icon` 单独提供，没有就退回宿主内置图标。插件没有「打开某个设置分节」的公开 API——`pluginNavigation` 只有 `openList()` 与 `openBundle(packageName)`，`shortcuts` 服务也只公开注册与描述、不公开派发。所以「去设置」借设置壳自己的 store：从 `sidebar.settings` 注册项取 store，`create()` 出的单例上调 `openSection('voice-hotkey')`，再退回「点界面入口 → 按导航文本点分节」；全程不合成键盘事件（桌面壳的键盘可能被原生层接管），都没有时不做事。
+- 启用引导弹窗挂在 `plugins.bundle.activation`（只在插件详情页），设置页里不出现；键位徽标点击一律跳设置页（`openAppSettings()`）。
+- `conversation.input.activity` 是 single 槽且已被语音麦克风占用，加不进去；提示挂 `conversation.composer.dock`，图标挂 `conversation.input.right`；朗读目标登记挂 `conversation.chat.assistant-actions`（官方朗读按钮也在这个槽，我们用独立 id `voice-hotkey-read-aloud-target`、order 30 注册一个渲染 null 的探针组件，只登记 `{sessionId, messageId}`）。
+- 朗读通路依赖的 `remote.readAloud` 只在 DSH **0.2.3-alpha.3** 及以上的安装里核实过存在；更低版本未验证。服务不可用时检测层判不可用、朗读键不拦键只提示，属预期降级——不要为朗读抬高整包 `engines.dsh`，语音功能在旧版仍然可用。
 - 插件详情页文档在 DSH 启动时读取并缓存，改 README 要重启才生效；`meta.detail` 优先于 `README.md`。
 - 开录前必须让焦点在编辑器里：官方按「开始录音」的瞬间以当前焦点定插入点，光标不在框里时转写结果没有落点。所以 `toggle()` 点开始按钮前先调 `ensureComposerFocus()`；焦点已在编辑器内时不要碰它，只在需要聚焦时才把光标折叠到末尾（别覆盖用户选区）。
 - 静音自动停止要另开一路麦克风：图是 `getUserMedia → createMediaStreamSource → AnalyserNode`，终点接 `createMediaStreamDestination()`，**绝不能接 `audioCtx.destination`**——Chromium 一旦把麦克风接到扬声器就关掉回声消除，官方录音的音质会塌。任何失败都要静默放弃，不能影响录音本身；开始按钮不可用时不额外开麦，分析麦要在手动停止、切会话/编辑器卸载、插件停用时立即释放。

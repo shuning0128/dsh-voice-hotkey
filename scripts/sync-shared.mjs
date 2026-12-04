@@ -1,12 +1,13 @@
-// 把 shared/hotkeys.js 内联进两个浏览器半的 client.js。
+// 把 shared/hotkeys.js 内联进 client.js。
 //
-// 两个包不能互相 require（宿主只解析冻结模块表），所以键位写法只能是「同一份源码、
-// 两处内联副本」。这个脚本就是那一步：按注释标记替换中间那段，标记以外的内容一个字不动。
+// 浏览器半不能用 require 拉本地文件（宿主只解析冻结模块表），所以键位写法只能是
+// 「同一份源码、一处内联副本」。这个脚本就是那一步：按注释标记替换中间那段，
+// 标记以外的内容一个字不动。
 //
 //   node scripts/sync-shared.mjs           写入（改完 shared/hotkeys.js 后跑）
 //   node scripts/sync-shared.mjs --check   只检查是否已同步；不同步时退出码 1
 //
-// 找不到标记、标记重复、两个半的内联块互相不一致，都直接失败，不做猜测性修复。
+// 找不到标记、标记重复、内联块与源文件不一致，都直接失败，不做猜测性修复。
 
 import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -20,8 +21,7 @@ const END = '// <<< shared:hotkeys'
 const INDENT = '    '
 
 const TARGETS = [
-  join(root, 'packages', 'voice', 'client.js'),
-  join(root, 'packages', 'read-aloud', 'client.js'),
+  join(root, 'client.js'),
 ]
 
 function fail(message) {

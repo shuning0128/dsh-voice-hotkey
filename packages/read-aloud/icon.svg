@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Read aloud">
-  <g transform="translate(0.8 1.4) scale(1)">
-    <rect x="8" y="24" width="9" height="16" rx="2" fill="#2b7fff"/>
-    <path d="M17 24 30 14v36L17 40Z" fill="#2b7fff"/>
-    <path d="M36 22a12 12 0 0 1 0 20" fill="none" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
-    <path d="M43 15a20 20 0 0 1 0 34" fill="none" stroke="#2b7fff" stroke-width="4" stroke-linecap="round"/>
-  </g>
-</svg>

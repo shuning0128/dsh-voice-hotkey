@@ -29,7 +29,7 @@
     "sync:shared": "node scripts/sync-shared.mjs",
     "pretest": "node scripts/sync-shared.mjs --check",
     "test": "node test/harness.mjs",
-    "check": "node --check index.js && node --check shared/hotkeys.js && node --check scripts/sync-shared.mjs && node --check packages/voice/index.js && node --check packages/voice/client.js && node --check packages/read-aloud/index.js && node --check packages/read-aloud/client.js",
+    "check": "node --check index.js && node --check client.js && node --check shared/hotkeys.js && node --check scripts/sync-shared.mjs",
     "prepack": "node scripts/sync-shared.mjs",
     "prepublishOnly": "node scripts/sync-shared.mjs --check"
   },
@@ -37,16 +37,17 @@
     "dsh": ">=0.2.1-rc.1 <0.3.0-0"
   },
   "dependencies": {
-    "@shuning0128/dsh-voice-hotkey-read-aloud": "0.3.0",
-    "@shuning0128/dsh-voice-hotkey-voice": "0.3.0"
+    "@deepseek-ai/schemastery": "^3.18.4"
   },
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -58,6 +59,11 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
     }
   }
 }

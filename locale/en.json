@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Voice input and read aloud hotkeys",
-    "description": "One bundle with two components: the voice input hotkey triggers dictation from the keyboard or a mouse button (optional silence auto-stop, focus before recording, auto-send after transcription) and requires \"Voice input\" enabled; the read aloud hotkey gives reading its own key and requires the official \"Read aloud\" bundle enabled. The two components are separate and can be disabled independently.",
+    "description": "One plugin, one settings page: the voice input hotkey triggers dictation from the keyboard or a mouse button (optional silence auto-stop, focus before recording, auto-send after transcription) and requires \"Voice input\" enabled; the read aloud hotkey gives reading its own key and requires the official \"Read aloud\" bundle enabled, which provides the reading itself. Keys and options live in Settings → \"Voice input and read aloud\".",
     "detail": "README.en.md"
   }
 }
