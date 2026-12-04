@@ -27,6 +27,7 @@ This is one package, one plugin, one settings page: it gives voice input (dictat
 - [Key rules](#key-rules)
 - [When dependencies are unavailable](#when-dependencies-are-unavailable)
 - [Known limitations](#known-limitations)
+- [Feedback and discussion](#feedback-and-discussion)
 - [Compatibility](#compatibility)
 - [License](#license)
 
@@ -218,6 +219,11 @@ When the config form cannot be read, the Load self-check row says a client resta
 - The Settings action in the setup dialog or on the icon opens the settings page and selects this section; if the host settings shell is unavailable it falls back to clicking the interface entry, which may occasionally land on the settings home.
 - Continuous playback synthesises each reply separately, so long sessions keep incurring charges; turn it off when not needed.
 - The official "Read aloud" offers cloud synthesis only, with no local model; dictation's local/cloud mode is decided by the official voice plugin. Both kinds of charges are settled by DSH and the service provider and are unrelated to this plugin.
+
+## Feedback and discussion
+
+- **Community thread** (DSH Plugin Community, Show and tell): https://github.com/moyuqing-man/dsh-plugin-community/discussions/6
+- **Issues and bugs**: https://github.com/shuning0128/dsh-voice-hotkey/issues
 
 ## Compatibility
 
