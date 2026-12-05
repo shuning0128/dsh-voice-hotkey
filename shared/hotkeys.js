@@ -144,8 +144,10 @@ const NUMPAD_NAME_BY_CODE = (() => {
   return table
 })()
 const MOUSE_NAME_BY_BUTTON = { 0: 'mouse1', 1: 'mouse2', 2: 'mouse3', 3: 'mouse4', 4: 'mouse5' }
-// 把一次真实按下翻译成可保存的键位字符串（录制用）。
-function eventToHotkey(event, isMouse) {
+// 把一次真实按下翻译成可保存的键位写法（录制用）。鼠标事件没有 key、
+// 键盘事件没有 button，按这个差别自动分辨输入源。
+function eventToHotkey(event) {
+  const isMouse = event.key === undefined && event.button !== undefined
   const mods = []
   if (event.ctrlKey) mods.push('ctrl')
   if (event.metaKey) mods.push('meta')
@@ -282,11 +284,9 @@ function parseHotkey(text) {
 
 function keyLabel(binding) {
   if (binding.mouse !== undefined) return MOUSE_LABELS[binding.mouse] || ('Mouse' + binding.mouse)
-  if (binding.code !== undefined && NUMPAD_LABELS[binding.code] !== undefined) return NUMPAD_LABELS[binding.code]
-  const key = binding.key
-  if (NAMED_LABELS[key] !== undefined) return NAMED_LABELS[key]
-  if (/^F\d+$/u.test(key)) return key
-  return key.toUpperCase()
+  if (binding.code !== undefined) return NUMPAD_LABELS[binding.code] || binding.code
+  return NAMED_LABELS[binding.key]
+    || (/^F\d+$/u.test(binding.key) ? binding.key : binding.key.toUpperCase())
 }
 
 function displayHotkey(binding) {
@@ -298,17 +298,13 @@ function displayHotkey(binding) {
   return [...mods, keyLabel(binding)].join('+')
 }
 
-function matchesMouse(event, binding) {
-  if (binding.mouse === undefined) return false
-  if (event.ctrlKey !== binding.ctrl || event.metaKey !== binding.meta) return false
-  if (event.altKey !== binding.alt || event.shiftKey !== binding.shift) return false
-  return event.button === binding.mouse
-}
-
+// 一次真实按下是否命中键位：鼠标按 button 比，键盘按 code/key 比。
 function matches(event, binding) {
-  if (binding.mouse !== undefined) return false
   if (event.ctrlKey !== binding.ctrl || event.metaKey !== binding.meta) return false
   if (event.altKey !== binding.alt || event.shiftKey !== binding.shift) return false
+  if (binding.mouse !== undefined) return event.button === binding.mouse
+  // 鼠标事件打到键盘键位上不算命中：mouse 事件没有 key。
+  if (typeof event.key !== 'string') return false
   const code = typeof event.code === 'string' ? event.code : ''
   if (binding.code !== undefined) return code === binding.code
   // 没绑小键盘就不要被小键盘误触：NumLock 开时它的数字和主键区同名。

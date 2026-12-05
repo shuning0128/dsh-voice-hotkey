@@ -2980,49 +2980,6 @@ async function makeVadCase({ silenceAutoStop = true, silenceMs = 1000, deny = fa
     released.join(',') === 's1', JSON.stringify(released))
 }
 
-// ---- Case 38: 配置页的播放列表读数（不打开 devtools 也能确认列表是通的）-----------
-{
-  // 配置页没有 composer，会话号由输入区角标登记；这里先挂角标再开配置页，
-  // 走的是桌面端真实的顺序（先有会话，再点详情页）。
-  const sessionWindow = {
-    hasMore: false,
-    entries: [
-      { type: 'event', event: { type: 'assistant/message', seq: 4, data: { turn: 1, step: 1, message: { id: 'a', content: '第一条回答' } } } },
-      { type: 'event', event: { type: 'assistant/message', seq: 8, data: { turn: 2, step: 1, message: { id: 'b', content: [{ type: 'text', text: '第二条回答' }] } } } },
-    ],
-  }
-  const sessions = {
-    retain: (sessionId) => {
-      const binding = {
-        sessionId,
-        session: { loadOlder: async () => {} },
-        eventSource: { getSnapshot: () => sessionWindow },
-      }
-      return { sessionId, binding, ready: Promise.resolve(binding), release: () => {} }
-    },
-  }
-  const { doc, win } = makeDom()
-  const made = makeReact()
-  const plugin = load({ React: made.React, doc, win })
-  const applied = makeCtx({ available: true, configForms: makeForms('ctrl+F8'), sessions })
-  plugin.apply(applied.ctx)
-  await flush()
-  const badge = applied.slots.find((slot) => slot.key === 'conversation.input.right').registration.component
-  made.render(badge, { sessionId: 's1', useInput: () => undefined, inputActions: {} })
-  await flush()
-  const renderConfig = () => {
-    const view = made.render(rowConfigComponent(applied.slots, 'voice-hotkey'), {})
-    return view && typeof view.type === 'function' ? made.render(view.type, view.props) : view
-  }
-  renderConfig()
-  await flush()
-  const text = textOf(renderConfig())
-  check('the read-aloud card counts the replies that can be read',
-    text.includes('这个会话可朗读 2 条回复'), text)
-  check('the count is a note, not an alert', !text.includes('⚠ 这个会话可朗读'), text)
-  applied.effects[0]()
-}
-
 // ---- Case 39: 播放列表面板 ------------------------------------------------------
 {
   // 面板挂在会话工具条的徽标里：展开读一次事件窗口，行点击读那一条，

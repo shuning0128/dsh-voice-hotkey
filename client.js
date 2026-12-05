@@ -199,9 +199,9 @@ window.__ModuleLoader__.load({
       vad = undefined
       if (current.timer !== undefined) { clearInterval(current.timer); current.timer = undefined }
       if (current.resumeTimer !== undefined) { clearTimeout(current.resumeTimer); current.resumeTimer = undefined }
-      try { if (current.analyser && typeof current.analyser.disconnect === 'function') current.analyser.disconnect() } catch (error) { /* 清理尽力而为 */ }
-      try { if (current.source && typeof current.source.disconnect === 'function') current.source.disconnect() } catch (error) { /* 清理尽力而为 */ }
-      try { if (current.sink && typeof current.sink.disconnect === 'function') current.sink.disconnect() } catch (error) { /* 清理尽力而为 */ }
+      for (const node of [current.analyser, current.source, current.sink]) {
+        try { if (node && typeof node.disconnect === 'function') node.disconnect() } catch (error) { /* 清理尽力而为 */ }
+      }
       try {
         if (current.stream && typeof current.stream.getTracks === 'function') {
           current.stream.getTracks().forEach((track) => track.stop())
@@ -276,6 +276,15 @@ window.__ModuleLoader__.load({
       showHint('静音自动停止没有生效：' + reason + '，本次请手动停止。', 'status')
     }
 
+    // resume() 拒绝时只 reject、不抛同步错（个别环境除外），catch 必须挂在 Promise
+    // 上；失败静默，由各自主链路兜底（VAD 等 stream 到了再试，朗读多在用户手势内）。
+    function resumeQuietly(audio) {
+      try {
+        const resuming = audio && audio.state === 'suspended' && typeof audio.resume === 'function' ? audio.resume() : undefined
+        if (resuming && typeof resuming.catch === 'function') resuming.catch(() => { /* 由主链路兜底 */ })
+      } catch (error) { /* 由主链路兜底 */ }
+    }
+
     function startVad(session, limitMs) {
       stopVad()
       if (!session || !(limitMs > 0)) return
@@ -301,10 +310,8 @@ window.__ModuleLoader__.load({
         return
       }
       state.audio = audio
-      try {
-        const resuming = audio.state === 'suspended' && typeof audio.resume === 'function' ? audio.resume() : undefined
-        if (resuming && typeof resuming.catch === 'function') resuming.catch(() => { /* 等 stream 到了再兜底 */ })
-      } catch (error) { /* 等 stream 到了再兜底 */ }
+      // 恢复失败不打紧：等 getUserMedia 返回后还有一次兜底。
+      resumeQuietly(audio)
       media.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
       }).then((stream) => {
@@ -489,21 +496,11 @@ window.__ModuleLoader__.load({
     const SILENCE_MIN_MS = 1000
     const SILENCE_MAX_MS = 30000
     // 秒数项只按范围收敛，不吸附到档位：手填的值要原样保留。
-    function clampMs(value, minMs, maxMs) {
-      const number = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : minMs
-      if (number < minMs) return minMs
-      if (number > maxMs) return maxMs
+    function clamp(value, min, max) {
+      const number = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : min
+      if (number < min) return min
+      if (number > max) return max
       return number
-    }
-    function normalizeSilence(value) {
-      return clampMs(value, SILENCE_MIN_MS, SILENCE_MAX_MS)
-    }
-    function clampDelay(value) {
-      const number = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0
-      return number < 0 ? 0 : number > MAX_AUTO_SEND_DELAY ? MAX_AUTO_SEND_DELAY : number
-    }
-    function clampHoldMin(value) {
-      return clampMs(value, HOLD_MIN_MIN_MS, HOLD_MIN_MAX_MS)
     }
 
     function attachmentKey(input) {
@@ -977,8 +974,10 @@ window.__ModuleLoader__.load({
       return table
     })()
     const MOUSE_NAME_BY_BUTTON = { 0: 'mouse1', 1: 'mouse2', 2: 'mouse3', 3: 'mouse4', 4: 'mouse5' }
-    // 把一次真实按下翻译成可保存的键位字符串（录制用）。
-    function eventToHotkey(event, isMouse) {
+    // 把一次真实按下翻译成可保存的键位写法（录制用）。鼠标事件没有 key、
+    // 键盘事件没有 button，按这个差别自动分辨输入源。
+    function eventToHotkey(event) {
+      const isMouse = event.key === undefined && event.button !== undefined
       const mods = []
       if (event.ctrlKey) mods.push('ctrl')
       if (event.metaKey) mods.push('meta')
@@ -1115,11 +1114,9 @@ window.__ModuleLoader__.load({
 
     function keyLabel(binding) {
       if (binding.mouse !== undefined) return MOUSE_LABELS[binding.mouse] || ('Mouse' + binding.mouse)
-      if (binding.code !== undefined && NUMPAD_LABELS[binding.code] !== undefined) return NUMPAD_LABELS[binding.code]
-      const key = binding.key
-      if (NAMED_LABELS[key] !== undefined) return NAMED_LABELS[key]
-      if (/^F\d+$/u.test(key)) return key
-      return key.toUpperCase()
+      if (binding.code !== undefined) return NUMPAD_LABELS[binding.code] || binding.code
+      return NAMED_LABELS[binding.key]
+        || (/^F\d+$/u.test(binding.key) ? binding.key : binding.key.toUpperCase())
     }
 
     function displayHotkey(binding) {
@@ -1131,17 +1128,13 @@ window.__ModuleLoader__.load({
       return [...mods, keyLabel(binding)].join('+')
     }
 
-    function matchesMouse(event, binding) {
-      if (binding.mouse === undefined) return false
-      if (event.ctrlKey !== binding.ctrl || event.metaKey !== binding.meta) return false
-      if (event.altKey !== binding.alt || event.shiftKey !== binding.shift) return false
-      return event.button === binding.mouse
-    }
-
+    // 一次真实按下是否命中键位：鼠标按 button 比，键盘按 code/key 比。
     function matches(event, binding) {
-      if (binding.mouse !== undefined) return false
       if (event.ctrlKey !== binding.ctrl || event.metaKey !== binding.meta) return false
       if (event.altKey !== binding.alt || event.shiftKey !== binding.shift) return false
+      if (binding.mouse !== undefined) return event.button === binding.mouse
+      // 鼠标事件打到键盘键位上不算命中：mouse 事件没有 key。
+      if (typeof event.key !== 'string') return false
       const code = typeof event.code === 'string' ? event.code : ''
       if (binding.code !== undefined) return code === binding.code
       // 没绑小键盘就不要被小键盘误触：NumLock 开时它的数字和主键区同名。
@@ -1530,16 +1523,25 @@ window.__ModuleLoader__.load({
     }
 
     // 设置入口后面的 ⚠：与徽标的橙/红同一口径——组件异常，或键位有需要处理的问题。
-    // 纯读，外壳每次渲染导航时调用一次；插件停用时不注册，自然没有。
+    // 槽位 label 是外壳渲染导航时的纯回调（不在 React 里），直接读模块状态、
+    // 组装成 monitorSummary 的输入，让 ⚠ 与徽标走同一个判定，不再各算一遍。
     function settingsAlertActive() {
-      if (conflictText !== '' || readAloudConflictText !== ''
-        || auditSummary !== '' || hotkeyLabel === '配置无效') return true
-      const voice = detection ? detection.snapshot('voice') : undefined
-      const readAloud = detection ? detection.snapshot('readAloud') : undefined
-      if (voice && voice.settled && voice.ready === false && softFeatures.voice) return true
-      if (readAloud && readAloud.settled && readAloud.ready === false
-        && readAloudBundleKind === 'on' && softFeatures.readAloud) return true
-      return false
+      const voice = detection ? detection.snapshot('voice') : IDLE_STATE
+      const readAloud = detection ? detection.snapshot('readAloud') : IDLE_STATE
+      return monitorSummary({
+        voiceSettled: voice.settled,
+        voiceReady: voice.ready,
+        readAloudSettled: readAloud.settled,
+        readAloudReady: readAloud.ready,
+        unbound: hotkeyLabel === '未绑定',
+        invalid: hotkeyLabel === '配置无效',
+        conflict: conflictText,
+        readAloudConflict: readAloudConflictText,
+        keyIssue: auditSummary,
+        voiceOff: !softFeatures.voice,
+        readAloudOff: !softFeatures.readAloud,
+        readAloudBundleKind,
+      }).alert
     }
 
     // 订阅检测层与提示的组件用这个，别再自己组合那几份状态。
@@ -1762,48 +1764,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // 配置页的读数：桌面端没有 devtools，用一行字证明列表是通的。
-    const IDLE_PLAYLIST_READOUT = { status: 'idle', count: 0, hasMore: false }
-    let playlistReadout = IDLE_PLAYLIST_READOUT
-    const playlistReadoutListeners = new Set()
-    function setPlaylistReadout(next) {
-      if (playlistReadout.status === next.status
-        && playlistReadout.count === next.count
-        && playlistReadout.hasMore === next.hasMore) return
-      playlistReadout = next
-      for (const listener of playlistReadoutListeners) listener()
-    }
-    function usePlaylistReadout() {
-      const [, bump] = React.useReducer((x) => x + 1, 0)
-      React.useEffect(() => {
-        playlistReadoutListeners.add(bump)
-        return () => playlistReadoutListeners.delete(bump)
-      }, [])
-      return playlistReadout
-    }
-    function refreshPlaylistReadout() {
-      const sessionId = currentSessionId() === undefined ? lastSessionId : currentSessionId()
-      if (typeof sessionId !== 'string' || sessionId === '') {
-        setPlaylistReadout({ status: 'none', count: 0, hasMore: false })
-        return
-      }
-      const list = readAloudPlaylist(sessionId)
-      setPlaylistReadout({
-        status: list.supported ? 'ok' : 'unsupported',
-        count: list.entries.length,
-        hasMore: list.hasMore,
-      })
-    }
-    function playlistReadoutText(readout) {
-      if (readout.status === 'ok' && readout.count > 0) {
-        return '这个会话可朗读 ' + readout.count + ' 条回复' + (readout.hasMore ? '（更早的历史还没读进来）。' : '。')
-      }
-      if (readout.status === 'ok') return '这个会话里还没有可朗读的回复。'
-      if (readout.status === 'unsupported') return '读不到会话历史，列表功能在当前版本不可用。'
-      if (readout.status === 'none') return '打开一个会话后，这里会显示可朗读的条数。'
-      return ''
-    }
-
     // ---- 朗读：一次朗读 = 一个队列，逐条合成、逐段播放 ----------------------
     // plan()/synthesize() 是官方「朗读」组件的远程接口：plan 给出切段与采样率，
     // synthesize 流式返回 base64 的 16 位 PCM。播放要用自己的 AudioContext——
@@ -1854,10 +1814,7 @@ window.__ModuleLoader__.load({
 
     function decodeBase64Samples(text) {
       if (typeof text !== 'string' || text === '') return new Uint8Array(0)
-      const binary = atob(text)
-      const bytes = new Uint8Array(binary.length)
-      for (let at = 0; at < binary.length; at += 1) bytes[at] = binary.charCodeAt(at)
-      return bytes
+      return Uint8Array.from(atob(text), (c) => c.charCodeAt(0))
     }
 
     // 播放器只做三件事：把一段 PCM 排到队尾、报告还剩多少没播完、关掉时收摊。
@@ -2087,10 +2044,7 @@ window.__ModuleLoader__.load({
       }
       stopReadAloud()
       const context = new AudioCtor()
-      if (context.state === 'suspended') {
-        // resume() 拒绝时只 reject、不抛同步错，必须挂在 Promise 上。
-        void context.resume().catch(() => { /* 用户手势内通常已恢复 */ })
-      }
+      resumeQuietly(context)
       const run = { queue: list, at, abort: new AbortController(), player: createReadAloudPlayer(context), paused: false, hold: [] }
       readAloudRun = run
       notifyReadAloud()
@@ -2854,7 +2808,7 @@ window.__ModuleLoader__.load({
             setState('修饰键不能单独当快捷键，请再按一个字母、功能键、小键盘键或鼠标键', true)
             return
           }
-          const eventRaw = eventToHotkey(event, false)
+          const eventRaw = eventToHotkey(event)
           if (eventRaw === undefined) {
             setState('这个键不能用作快捷键', true)
             return
@@ -2870,7 +2824,7 @@ window.__ModuleLoader__.load({
           }
           event.preventDefault()
           event.stopPropagation()
-          const eventRaw = eventToHotkey(event, true)
+          const eventRaw = eventToHotkey(event)
           if (eventRaw === undefined) {
             setState('这个鼠标键不能用作快捷键', true)
             return
@@ -3071,7 +3025,7 @@ window.__ModuleLoader__.load({
           setText(format(savedMs))
           return
         }
-        const next = clampMs(decimals
+        const next = clamp(decimals
           ? Math.round(seconds * 10) * (scale / 10)
           : Math.round(seconds) * scale, minMs, maxMs)
         setText(format(next))
@@ -3324,7 +3278,7 @@ window.__ModuleLoader__.load({
         fieldLabel: '下一条键位录制框',
       }, (candidate) => bindingConflicts('下一条', candidate))
       const delay = useSecondsField({
-        savedMs: clampMs((snap && snap.value ? snap.value.autoSendDelay : 0) * 1000, 0, MAX_AUTO_SEND_DELAY * 1000),
+        savedMs: clamp((snap && snap.value ? snap.value.autoSendDelay : 0) * 1000, 0, MAX_AUTO_SEND_DELAY * 1000),
         saveMs: (ms) => setAutoSendOptions('autoSendDelay', ms / 1000),
         presets: DELAY_PRESETS_MS,
         minMs: 0,
@@ -3336,7 +3290,7 @@ window.__ModuleLoader__.load({
       })
       // 「最短按住时长」：只在 hold 模式出现，同样是档位 + 手动设置。
       const holdMin = useSecondsField({
-        savedMs: clampHoldMin(snap && snap.value ? snap.value.holdMinMs : HOLD_MIN_DEFAULT),
+        savedMs: clamp(snap && snap.value ? snap.value.holdMinMs : HOLD_MIN_DEFAULT, HOLD_MIN_MIN_MS, HOLD_MIN_MAX_MS),
         saveMs: (ms) => setAutoSendOptions('holdMinMs', ms),
         presets: HOLD_MIN_OPTIONS,
         minMs: HOLD_MIN_MIN_MS,
@@ -3349,7 +3303,7 @@ window.__ModuleLoader__.load({
       })
       // 「静音判定」：预设档 + 手动设置；判定时长在 hold 模式或开关关闭时禁用。
       const silence = useSecondsField({
-        savedMs: normalizeSilence(snap && snap.value ? snap.value.silenceMs : SILENCE_DEFAULT),
+        savedMs: clamp(snap && snap.value ? snap.value.silenceMs : SILENCE_DEFAULT, SILENCE_MIN_MS, SILENCE_MAX_MS),
         saveMs: (ms) => setAutoSendOptions('silenceMs', ms),
         presets: SILENCE_OPTIONS,
         minMs: SILENCE_MIN_MS,
@@ -3375,21 +3329,12 @@ window.__ModuleLoader__.load({
       // 自检的结论与文案也在提前返回之前算好：两条返回路径都要能说出原因。
       const checkState = useSelfCheck()
       const selfCheckText = selfCheckMessage(checkState)
-      // 朗读卡的读数：读的是会话事件窗口，不是当前页面能不能朗读。
-      const playlistReadout = usePlaylistReadout()
-      const playlistNoteText = playlistReadoutText(playlistReadout)
       // 上游插件的安装/启用状态只在「确实缺失」时才去查（会走远程调用）。
       const [tick, setTick] = React.useState(0)
       const [enableBusy, setEnableBusy] = React.useState(false)
       const pluginState = useVoicePluginState(dep.settled && dep.ready === false, tick)
       React.useEffect(() => {
-        refreshPlaylistReadout()
-        const redraw = () => refreshPlaylistReadout()
-        window.addEventListener('focus', redraw)
-        return () => {
-          window.removeEventListener('focus', redraw)
-          releasePlaylist()
-        }
+        releasePlaylist()
       }, [])
       if (!form) {
         return React.createElement('div', null,
@@ -3893,9 +3838,6 @@ window.__ModuleLoader__.load({
       ], TITLE_MAIN, 'row-panel-opacity', false))
       if (readAloudDep.settled && readAloudDep.ready === false) {
         addReadAloudRow(statusLine(READ_ALOUD_HINT_TEXT, true, '10px 0 0'))
-      }
-      if (playlistNoteText !== '') {
-        addReadAloudRow(noteBlock(playlistNoteText, 'playlist-readout'))
       }
       const readAloudCard = React.createElement('div', { style: dimmedCard(!soft.readAloud) }, readAloudRows)
 
@@ -5213,8 +5155,8 @@ window.__ModuleLoader__.load({
       window.__voiceHotkeyKeys = {
         parse: parseHotkeyDetailed,
         display: displayHotkey,
-        // 鼠标键位在语音半走 matchesMouse：matches() 只认键盘。
-        matches: (event, binding) => (binding.mouse === undefined ? matches(event, binding) : matchesMouse(event, binding)),
+        // matches() 按键位自身形态分发：鼠标比 button，键盘比 code/key。
+        matches,
       }
       // 小球的贴边锚点：给测试与排查一个出口（纯函数，无副作用）。
       window.__voiceHotkeyDock = {
@@ -5265,7 +5207,6 @@ window.__ModuleLoader__.load({
           cleanupHold()
           stopVad()
           releasePlaylist()
-          setPlaylistReadout(IDLE_PLAYLIST_READOUT)
           lastSessionId = undefined
           vadWarned = false
           cancelAutoSend(false)
@@ -5536,23 +5477,23 @@ window.__ModuleLoader__.load({
             }
             if (recordingHotkey) return
             suppressContextMenu = false
-            if (readAloudBinding !== null && matchesMouse(event, readAloudBinding)) {
+            if (readAloudBinding !== null && matches(event, readAloudBinding)) {
               suppressContextMenu = beginReadAloudPress(event) === true && event.button === 2
               return
             }
             // 悬浮窗三个键位的鼠标写法：与主键同一套「匹配即消费」的规则。
             if (readAloudDockMode === 'hotkey' && readAloudDockBinding !== null
-              && readAloudDockBinding.mouse !== undefined && matchesMouse(event, readAloudDockBinding)) {
+              && readAloudDockBinding.mouse !== undefined && matches(event, readAloudDockBinding)) {
               suppressContextMenu = event.button === 2
               runDockKey('toggle')
               return
             }
             if (readAloudDockMode !== 'never') {
               const dockMouse = readAloudPrevBinding !== null && readAloudPrevBinding.mouse !== undefined
-                && matchesMouse(event, readAloudPrevBinding)
+                && matches(event, readAloudPrevBinding)
                 ? 'prev'
                 : readAloudNextBinding !== null && readAloudNextBinding.mouse !== undefined
-                  && matchesMouse(event, readAloudNextBinding)
+                  && matches(event, readAloudNextBinding)
                   ? 'next'
                   : undefined
               if (dockMouse !== undefined) {
@@ -5561,7 +5502,7 @@ window.__ModuleLoader__.load({
                 return
               }
             }
-            if (binding === null || !matchesMouse(event, binding)) return
+            if (binding === null || !matches(event, binding)) return
             if (holdState) return
             suppressContextMenu = runHotkey(event) === true && event.button === 2
           }
@@ -5750,18 +5691,18 @@ window.__ModuleLoader__.load({
               const nextAutoSend = Boolean(snap && snap.value && snap.value.autoSend === true)
               if (autoSend && !nextAutoSend) cancelAutoSend(false)
               autoSend = nextAutoSend
-              autoSendDelaySeconds = clampDelay(snap && snap.value ? snap.value.autoSendDelay : 0)
+              autoSendDelaySeconds = clamp(snap && snap.value ? snap.value.autoSendDelay : 0, 0, MAX_AUTO_SEND_DELAY)
               autoSendBusy = snap && snap.value && snap.value.autoSendBusy === 'enter' ? 'enter' : 'queue'
               const nextTrigger = snap && snap.value && snap.value.triggerMode === 'hold' ? 'hold' : 'toggle'
               if (nextTrigger !== triggerMode) {
                 if (holdState) stopHold(true)
                 triggerMode = nextTrigger
               }
-              holdMinMs = clampHoldMin(snap && snap.value ? snap.value.holdMinMs : HOLD_MIN_DEFAULT)
+              holdMinMs = clamp(snap && snap.value ? snap.value.holdMinMs : HOLD_MIN_DEFAULT, HOLD_MIN_MIN_MS, HOLD_MIN_MAX_MS)
               const nextSilence = Boolean(snap && snap.value && snap.value.silenceAutoStop === true)
               if (!nextSilence && silenceAutoStop) stopVad()
               silenceAutoStop = nextSilence
-              silenceMs = normalizeSilence(snap && snap.value ? snap.value.silenceMs : SILENCE_DEFAULT)
+              silenceMs = clamp(snap && snap.value ? snap.value.silenceMs : SILENCE_DEFAULT, SILENCE_MIN_MS, SILENCE_MAX_MS)
               const text = resolveRaw(snap && snap.value ? snap.value.hotkey : undefined)
               if (text === '') {
                 binding = null
