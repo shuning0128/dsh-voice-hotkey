@@ -1,5 +1,9 @@
 # 变更记录
 
+## 0.3.3 — 2026-12-24
+
+- 已支持 DeepSeek Harness 0.4.0-alpha.1（`engines.dsh` 简化为 `>=0.2.1-rc.1 <0.5.0-0`）。
+
 ## 0.3.2 — 2026-12-13
 
 - 已支持 DeepSeek Harness 0.3.0-rc.1（`engines.dsh` 增加 `>=0.3.0-rc.1 <0.4.0-0`）。
